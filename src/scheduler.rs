@@ -202,6 +202,8 @@ pub struct Job {
     pub started: Option<Instant>,
     pub grant: Grant,
     pub stop: Option<i32>,
+    pub group: Option<i32>,
+    pub signalled: Option<Instant>,
     pub reason: &'static str,
 }
 
@@ -211,7 +213,7 @@ pub struct Scheduler {
     pub jobs: Vec<Job>,
     pub pressure: &'static str,
     idle_since: Instant,
-    next: u64,
+    pub next: u64,
 }
 
 impl Scheduler {
@@ -256,6 +258,8 @@ impl Scheduler {
             started: None,
             grant: Grant::default(),
             stop: None,
+            group: None,
+            signalled: None,
             reason: "Queued",
         });
         Ok(id)
@@ -269,8 +273,7 @@ impl Scheduler {
         }
     }
 
-    // All reservations are made under one lock. A pending benchmark closes admission
-    // before waiting for existing groups to drain, so incoming builds cannot starve it.
+    // Eligible benchmarks drain shared work before admission.
     pub fn schedule(&mut self, now: Instant) {
         let p = &self.policy;
         let mut cpu = p.cpu;
@@ -304,7 +307,6 @@ impl Scheduler {
                 };
                 queue.push((std::cmp::Reverse(rank + age / 60), i));
                 j.reason = "Waiting for capacity";
-                // Default requests adapt to profile changes while the job is queued.
                 let boost = j.spec.bench && p.boost;
                 let limit = if boost { self.machine.cpu } else { p.cpu };
                 j.grant = Grant {
@@ -385,7 +387,7 @@ impl Scheduler {
                 gpu -= u32::from(g.gpu);
                 ""
             };
-            // Briefly allow smaller jobs to backfill, then hold capacity for older work.
+            // Backfill for up to one minute.
             if j.started.is_none() && now.duration_since(j.queued).as_secs() >= 60 {
                 reserve = true;
             }

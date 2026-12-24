@@ -196,3 +196,135 @@ fn group_cleanup_on_disconnect_and_cancel() {
         std::fs::remove_file(file).unwrap();
     }
 }
+
+#[test]
+fn copied_environment_cannot_reuse_another_group() {
+    let c = Client::new();
+    let mut parent = c.spawn(&["run", "--cpu", "2", "sleep", "10"]);
+    c.until(|v| v["jobs"][0]["state"] == "running");
+    let id = c.status()["jobs"][0]["id"].to_string();
+    let mut forged = c
+        .cmd(&["bench", "--wait", "1s", "touch", "bypassed"])
+        .env("DSPATCH_JOB_ID", &id)
+        .env("DSPATCH_MODE", "bench")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    c.until(|v| v["jobs"][1]["state"] == "waiting");
+    assert_eq!(forged.wait().unwrap().code(), Some(75));
+    assert!(!c.0.path().join("bypassed").exists());
+    c.ok(&["cancel", &id]);
+    assert_eq!(parent.wait().unwrap().code(), Some(125));
+}
+
+#[test]
+fn nested_runs_use_verified_limits() {
+    let c = Client::new();
+    let exe = env!("CARGO_BIN_EXE_dspatch");
+    let out = c.ok(&[
+        "run",
+        "env",
+        "-u",
+        "DSPATCH_JOB_ID",
+        exe,
+        "run",
+        "--cpu",
+        "1",
+        "sh",
+        "-c",
+        "echo $DSPATCH_JOB_ID:$CARGO_BUILD_JOBS",
+    ]);
+    assert_eq!(out.stdout, b"1:1\n");
+    for args in [
+        vec!["run", "env", "DSPATCH_MODE=bench", exe, "bench", "true"],
+        vec!["run", exe, "run", "--timeout", "1s", "true"],
+        vec![
+            "run",
+            "env",
+            "DSPATCH_CPU=8",
+            exe,
+            "run",
+            "--cpu",
+            "4",
+            "true",
+        ],
+    ] {
+        assert_eq!(c.cmd(&args).output().unwrap().status.code(), Some(1));
+    }
+}
+
+#[test]
+fn restart_waits_for_previous_process_group_and_preserves_ids() {
+    let c = Client::new();
+    c.ok(&["shutdown"]);
+    thread::sleep(Duration::from_millis(100));
+    let mut daemon = c.spawn(&["serve"]);
+    let socket = c.0.path().join("private/service.sock");
+    let start = Instant::now();
+    while !socket.exists() {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut old = c.spawn(&[
+        "run",
+        "sh",
+        "-c",
+        "trap '' TERM; echo $$ > leader; exec sleep 15",
+    ]);
+    c.until(|_| c.0.path().join("leader").exists());
+    let first = c.status()["jobs"][0]["id"].to_string();
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    let mut bench = c.spawn(&[
+        "bench",
+        "sh",
+        "-c",
+        "if kill -0 $(cat leader) 2>/dev/null; then exit 70; fi; touch admitted; sleep .4",
+    ]);
+    c.until(|_| c.0.path().join("admitted").exists());
+    assert!(
+        !c.cmd(&["cancel", &first])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!old.wait().unwrap().success());
+    assert!(bench.wait().unwrap().success());
+}
+
+#[test]
+fn deadline_wins_over_late_exit() {
+    let c = Client::new();
+    let out = c
+        .cmd(&["run", "-t", "1s", "sleep", "1.01"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(124));
+}
+
+#[test]
+fn suspended_wrapper_cannot_disable_timeout() {
+    let c = Client::new();
+    let mut wrapper = c.spawn(&[
+        "run",
+        "-t",
+        "1s",
+        "sh",
+        "-c",
+        "trap 'touch stopped; exit 0' TERM; touch ready; while true; do sleep .1; done",
+    ]);
+    c.until(|_| c.0.path().join("ready").exists());
+    let pid = wrapper.id() as i32;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let start = Instant::now();
+    let stopped = c.0.path().join("stopped");
+    while !stopped.exists() && start.elapsed() < Duration::from_secs(4) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    unsafe {
+        libc::kill(pid, libc::SIGCONT);
+    }
+    assert!(stopped.exists());
+    assert_eq!(wrapper.wait().unwrap().code(), Some(124));
+}

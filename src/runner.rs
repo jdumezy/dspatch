@@ -27,7 +27,7 @@ extern "C" fn interrupted(signal: i32) {
     SIGNAL.store(signal, Ordering::Relaxed);
 }
 
-fn signal_group(pid: i32, sig: i32) -> bool {
+pub fn signal_group(pid: i32, sig: i32) -> bool {
     pid > 1 && unsafe { libc::kill(-pid, sig) == 0 }
 }
 
@@ -67,8 +67,7 @@ impl Drop for Foreground {
     }
 }
 
-// The child waits on a private fd until the broker knows its process group.
-// If either side dies before registration, EOF prevents the command starting.
+// Execution starts after process group registration.
 pub fn gate(fd: i32, argv: Vec<OsString>) -> Result<i32> {
     ensure!(fd >= 3, "Missing launch descriptor");
     let mut pipe = unsafe { UnixStream::from_raw_fd(fd) };
@@ -88,7 +87,7 @@ pub fn gate(fd: i32, argv: Vec<OsString>) -> Result<i32> {
     })
 }
 
-// Wake immediately on exit, otherwise only for the next lease heartbeat.
+// The exit event interrupts the heartbeat wait.
 fn exit_event(pid: i32) -> Option<OwnedFd> {
     unsafe {
         let fd = libc::kqueue();
@@ -132,27 +131,53 @@ fn wait_event(queue: Option<&OwnedFd>) {
 }
 
 fn prepare(
-    cmd: &mut Command,
-    argv: &[OsString],
+    mut argv: Vec<OsString>,
     g: Grant,
     id: u64,
     bench: bool,
     explicit_cpu: bool,
-) {
+    gate: Option<i32>,
+) -> Result<Command> {
+    let tool = Path::new(&argv[0])
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let limited = !g.boost || explicit_cpu;
+    let n = g.cpu.to_string();
+    if limited
+        && matches!(tool.as_ref(), "ninja" | "make" | "gmake" | "xcodebuild")
+        && !argv.iter().skip(1).any(|s| {
+            s.to_string_lossy().starts_with("-j") || s.to_string_lossy().starts_with("--jobs")
+        })
+    {
+        let option = if tool == "xcodebuild" { "-jobs" } else { "-j" };
+        argv.splice(1..1, [OsString::from(option), OsString::from(&n)]);
+    }
+    if g.quiet && gate.is_some() {
+        argv.splice(
+            ..0,
+            ["/usr/sbin/taskpolicy", "-c", "utility"].map(OsString::from),
+        );
+    }
+    let mut cmd = if let Some(fd) = gate {
+        let mut cmd = Command::new(env::current_exe()?);
+        cmd.process_group(0)
+            .arg("__exec")
+            .arg(fd.to_string())
+            .arg("--")
+            .args(argv);
+        cmd
+    } else {
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        cmd
+    };
     cmd.env("DSPATCH_JOB_ID", id.to_string())
         .env("DSPATCH_MODE", if bench { "bench" } else { "run" })
         .env("DSPATCH_CPU", g.cpu.to_string())
         .env("DSPATCH_MEMORY_GIB", g.memory.to_string())
         .env("DSPATCH_GPU", if g.gpu { "1" } else { "0" });
-    if g.quiet {
-        cmd.args(["/usr/sbin/taskpolicy", "-c", "utility"]);
-    }
-    let tool = Path::new(&argv[0])
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy();
-    if !g.boost || explicit_cpu {
-        let n = g.cpu.to_string();
+    if limited {
         for key in [
             "CARGO_BUILD_JOBS",
             "CMAKE_BUILD_PARALLEL_LEVEL",
@@ -168,39 +193,11 @@ fn prepare(
         ] {
             cmd.env(key, &n);
         }
-        if matches!(tool.as_ref(), "ninja" | "make" | "gmake" | "xcodebuild")
-            && !argv.iter().skip(1).any(|s| {
-                s.to_string_lossy().starts_with("-j") || s.to_string_lossy().starts_with("--jobs")
-            })
-        {
-            cmd.arg(&argv[0])
-                .arg(if tool == "xcodebuild" { "-jobs" } else { "-j" })
-                .arg(&n)
-                .args(&argv[1..]);
-            return;
-        }
     }
-    cmd.args(argv);
+    Ok(cmd)
 }
 
 pub fn run(spec: Spec, argv: Vec<OsString>) -> Result<i32> {
-    if env::var_os("DSPATCH_JOB_ID").is_some() {
-        ensure!(
-            !spec.bench || env::var("DSPATCH_MODE").as_deref() == Ok("bench"),
-            "Cannot upgrade a running shared lease. Use dspatch bench on the outer command"
-        );
-        ensure!(
-            spec.cpu.is_none_or(
-                |n| Some(n) <= env::var("DSPATCH_CPU").ok().and_then(|s| s.parse().ok())
-            ) && spec.memory.is_none_or(|n| Some(n)
-                <= env::var("DSPATCH_MEMORY_GIB")
-                    .ok()
-                    .and_then(|s| s.parse().ok()))
-                && (!spec.gpu || env::var("DSPATCH_GPU").as_deref() == Ok("1")),
-            "Nested job exceeds its parent reservation"
-        );
-        return Err(Command::new(&argv[0]).args(&argv[1..]).exec().into());
-    }
     unsafe {
         for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
             libc::signal(sig, interrupted as *const () as libc::sighandler_t);
@@ -212,6 +209,21 @@ pub fn run(spec: Spec, argv: Vec<OsString>) -> Result<i32> {
     let mut s = service::connect(true)?;
     let mut r = service::request(&mut s, Request::Submit { spec })?;
     let id = r["id"].as_u64().context("Missing job id")?;
+    if r["inherited"] == true {
+        let grant = serde_json::from_value(r["grant"].clone())?;
+        let mut cmd = prepare(
+            argv,
+            grant,
+            id,
+            r["bench"] == true,
+            r["limit"] == true,
+            None,
+        )?;
+        unsafe {
+            libc::signal(libc::SIGTTOU, libc::SIG_DFL);
+        }
+        return Err(cmd.exec().into());
+    }
     let mut reported = false;
     let g: Grant = loop {
         if let Some(code) = r["stop"].as_i64() {
@@ -235,14 +247,10 @@ pub fn run(spec: Spec, argv: Vec<OsString>) -> Result<i32> {
         thread::sleep(Duration::from_millis(150));
         r = service::request(&mut s, Request::Tick { pid: None })?;
     };
+    let _reservation = service::hold_group()?;
     let (mut control, gate) = UnixStream::pair()?;
     let fd = gate.as_raw_fd();
-    let mut cmd = Command::new(env::current_exe()?);
-    cmd.process_group(0)
-        .arg("__exec")
-        .arg(fd.to_string())
-        .arg("--");
-    prepare(&mut cmd, &argv, g, id, bench, explicit_cpu);
+    let mut cmd = prepare(argv, g, id, bench, explicit_cpu, Some(fd))?;
     unsafe {
         cmd.pre_exec(move || {
             if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
@@ -305,6 +313,9 @@ pub fn run(spec: Spec, argv: Vec<OsString>) -> Result<i32> {
         let _ = child.wait();
     }
     cleanup(pid);
-    let _ = service::request(&mut s, Request::Done);
+    let final_reply = service::request(&mut s, Request::Done)?;
+    if let Some(stop) = final_reply["stop"].as_i64() {
+        return Ok(stop as i32);
+    }
     result
 }

@@ -77,6 +77,22 @@ fn write(s: &mut Wire, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+// A replacement scheduler waits for old wrappers to finish cleanup.
+fn barrier() -> Result<fs::File> {
+    Ok(fs::File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(home()?.join("groups.lock"))?)
+}
+
+pub fn hold_group() -> Result<fs::File> {
+    let file = barrier()?;
+    file.lock_shared()?;
+    Ok(file)
+}
+
 pub fn connect(start: bool) -> Result<Wire> {
     let path = home()?.join("service.sock");
     match UnixStream::connect(&path) {
@@ -109,7 +125,7 @@ pub fn connect(start: bool) -> Result<Wire> {
     thread::spawn(move || {
         let _ = child.wait();
     });
-    for _ in 0..100 {
+    for _ in 0..350 {
         thread::sleep(Duration::from_millis(20));
         if let Ok(s) = UnixStream::connect(&path) {
             return wire(s);
@@ -161,8 +177,7 @@ fn snapshot(q: &Scheduler, now: Instant) -> Value {
 
 type Shared = Arc<Mutex<Scheduler>>;
 
-// A lease lives exactly as long as its private stream. Keep capacity reserved
-// through cleanup even when the submitting CLI is killed without a chance to exit.
+// Disconnect cleanup retains the reservation until the group exits.
 struct Lease {
     id: u64,
     queue: Shared,
@@ -181,12 +196,8 @@ impl Drop for Lease {
     }
 }
 
-// Never arm the disconnect watchdog for an unrelated process group.
-fn owns_group(stream: &Wire, pid: i32) -> bool {
+fn peer_pid(stream: &Wire) -> Result<i32> {
     use std::os::fd::AsRawFd;
-    if pid <= 1 {
-        return false;
-    }
     let mut peer = 0i32;
     let mut len = size_of_val(&peer) as libc::socklen_t;
     unsafe {
@@ -198,8 +209,18 @@ fn owns_group(stream: &Wire, pid: i32) -> bool {
             &mut len,
         ) != 0
         {
-            return false;
+            return Err(io::Error::last_os_error().into());
         }
+    }
+    ensure!(peer > 0, "Invalid peer");
+    Ok(peer)
+}
+
+fn owns_group(peer: i32, pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    unsafe {
         let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
         let size = size_of::<libc::proc_bsdinfo>() as i32;
         if libc::proc_pidinfo(
@@ -222,7 +243,43 @@ fn handle(stream: &mut Wire, shared: Shared) -> Result<()> {
     let mut q = shared.lock().unwrap();
     let now = Instant::now();
     if let Request::Submit { spec } = req {
+        let peer = peer_pid(stream)?;
+        let group = unsafe { libc::getpgid(peer) };
+        ensure!(group > 0, "Submitting process is gone");
+        q.schedule(now);
+        if let Some(parent) = q.jobs.iter().find(|j| j.group == Some(group)) {
+            ensure!(parent.stop.is_none(), "Parent lease is ending");
+            ensure!(
+                !spec.bench || parent.spec.bench,
+                "Use bench on the outer command"
+            );
+            ensure!(
+                spec.timeout.is_none() && spec.wait.is_none(),
+                "Set deadlines on the outer command"
+            );
+            let mut grant = parent.grant;
+            ensure!(
+                spec.cpu.is_none_or(|n| (1..=grant.cpu).contains(&n))
+                    && spec.memory.is_none_or(|n| (1..=grant.memory).contains(&n))
+                    && (!spec.gpu || grant.gpu),
+                "Nested job exceeds its parent reservation"
+            );
+            grant.cpu = spec.cpu.unwrap_or(grant.cpu);
+            grant.memory = spec.memory.unwrap_or(grant.memory);
+            let reply = json!({"id":parent.id, "inherited":true, "bench":parent.spec.bench,
+                "limit":spec.cpu.is_some() || parent.spec.cpu.is_some(), "grant":grant});
+            drop(q);
+            return write(stream, &reply);
+        }
+        let dir = home()?;
         let id = q.add(spec, now)?;
+        let tmp = dir.join("next-id.tmp");
+        if let Err(e) =
+            fs::write(&tmp, q.next.to_string()).and_then(|_| fs::rename(tmp, dir.join("next-id")))
+        {
+            q.remove(id, now);
+            return Err(e.into());
+        }
         drop(q);
         let mut lease = Lease {
             id,
@@ -244,16 +301,25 @@ fn handle(stream: &mut Wire, shared: Shared) -> Result<()> {
                         ensure!(
                             !response["grant"].is_null()
                                 && lease.pid.is_none()
-                                && owns_group(stream, pid),
+                                && owns_group(peer, pid),
                             "Invalid process group"
                         );
                         lease.pid = Some(pid);
+                        let mut q = lease.queue.lock().unwrap();
+                        q.jobs.iter_mut().find(|j| j.id == id).unwrap().group = Some(pid);
                     }
                 }
                 Request::Done => {
+                    let stop = {
+                        let mut q = lease.queue.lock().unwrap();
+                        q.schedule(Instant::now());
+                        let job = q.jobs.iter_mut().find(|j| j.id == id).unwrap();
+                        job.group = None;
+                        job.stop
+                    };
                     lease.pid = None;
                     drop(lease);
-                    return write(stream, &json!({"ok":true}));
+                    return write(stream, &json!({"ok":true,"stop":stop}));
                 }
                 _ => bail!("Expected lease heartbeat"),
             }
@@ -304,6 +370,9 @@ pub fn serve() -> Result<()> {
         }
         return Err(e.into());
     }
+    let drain = barrier()?;
+    drain.lock()?;
+    drop(drain);
     let machine = Machine::detect();
     let policy = match fs::read(dir.join("policy.json")) {
         Ok(bytes) => serde_json::from_slice::<Policy>(&bytes)?.update(Patch::default(), machine)?,
@@ -321,6 +390,11 @@ pub fn serve() -> Result<()> {
     }
     let listener = UnixListener::bind(path)?;
     let mut q = Scheduler::new(machine, policy);
+    q.next = match fs::read_to_string(dir.join("next-id")) {
+        Ok(value) => value.trim().parse()?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 1,
+        Err(e) => return Err(e.into()),
+    };
     q.pressure = pressure();
     let shared = Arc::new(Mutex::new(q));
     let watcher = shared.clone();
@@ -330,7 +404,20 @@ pub fn serve() -> Result<()> {
             let p = pressure();
             let mut q = watcher.lock().unwrap();
             q.pressure = p;
-            q.schedule(Instant::now());
+            let now = Instant::now();
+            q.schedule(now);
+            // Suspended wrappers rely on the scheduler for termination.
+            for job in &mut q.jobs {
+                if let (Some(_), Some(pid)) = (job.stop, job.group) {
+                    let sent = job.signalled.get_or_insert(now);
+                    let signal = if now.duration_since(*sent) >= Duration::from_secs(2) {
+                        libc::SIGKILL
+                    } else {
+                        libc::SIGTERM
+                    };
+                    crate::runner::signal_group(pid, signal);
+                }
+            }
         }
     });
     for conn in listener.incoming() {
