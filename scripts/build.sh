@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --release --locked
-bundle="$PWD/build/dspatch.app"
+bundle="$PWD/build/Local.noindex/dspatch.app"
 bin="$bundle/Contents/MacOS"
 mkdir -p "$bin" "$bundle/Contents/Resources" build/AppIcon.iconset
 xcrun swift scripts/Icon.swift build/AppIcon.iconset
