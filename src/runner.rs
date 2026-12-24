@@ -72,8 +72,12 @@ pub fn gate(fd: i32, argv: Vec<OsString>) -> Result<i32> {
     ensure!(fd >= 3, "Missing launch descriptor");
     let mut pipe = unsafe { UnixStream::from_raw_fd(fd) };
     let mut byte = [0];
+    pipe.set_read_timeout(Some(REGISTRATION))?;
     pipe.read_exact(&mut byte)?;
     ensure!(byte == [1], "Invalid grant");
+    let id = env::var("DSPATCH_JOB_ID")?.parse()?;
+    service::request(&mut service::connect(false)?, Request::Launch { id })?;
+    pipe.write_all(&[1])?;
     drop(pipe);
     unsafe {
         libc::signal(libc::SIGTTOU, libc::SIG_DFL);
@@ -87,46 +91,76 @@ pub fn gate(fd: i32, argv: Vec<OsString>) -> Result<i32> {
     })
 }
 
-// The exit event interrupts the heartbeat wait.
-fn exit_event(pid: i32) -> Option<OwnedFd> {
-    unsafe {
-        let fd = libc::kqueue();
-        if fd == -1 {
-            return None;
+// Wait for process exit, broker loss or the local deadline.
+fn supervise(
+    child: &mut std::process::Child,
+    socket: i32,
+    deadline: Instant,
+) -> Result<Option<i32>> {
+    let queue = unsafe { libc::kqueue() };
+    ensure!(queue >= 0, "Cannot monitor child");
+    let queue = unsafe { OwnedFd::from_raw_fd(queue) };
+    let event = |ident, filter, fflags| libc::kevent {
+        ident,
+        filter,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let changes = [
+        event(child.id() as usize, libc::EVFILT_PROC, libc::NOTE_EXIT),
+        event(socket as usize, libc::EVFILT_READ, 0),
+    ];
+    let mut count = 2;
+    loop {
+        let signal = SIGNAL.load(Ordering::Relaxed);
+        if signal != 0 {
+            signal_group(child.id() as i32, signal);
+            return Ok(Some(128 + signal));
         }
-        let queue = OwnedFd::from_raw_fd(fd);
-        let change = libc::kevent {
-            ident: pid as usize,
-            filter: libc::EVFILT_PROC,
-            flags: libc::EV_ADD | libc::EV_ONESHOT,
-            fflags: libc::NOTE_EXIT,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        (libc::kevent(fd, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) == 0)
-            .then_some(queue)
-    }
-}
-
-fn wait_event(queue: Option<&OwnedFd>) {
-    if let Some(fd) = queue {
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(
+                status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
+            ));
+        }
+        let left = (deadline - now).min(Duration::from_secs(1));
         let timeout = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 150_000_000,
+            tv_sec: left.as_secs() as _,
+            tv_nsec: left.subsec_nanos() as _,
         };
-        let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
-        unsafe {
+        let mut result = std::mem::MaybeUninit::<libc::kevent>::uninit();
+        let n = unsafe {
             libc::kevent(
-                fd.as_raw_fd(),
-                std::ptr::null(),
-                0,
-                event.as_mut_ptr(),
+                queue.as_raw_fd(),
+                changes.as_ptr(),
+                count,
+                result.as_mut_ptr(),
                 1,
                 &timeout,
-            );
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
         }
-    } else {
-        thread::sleep(Duration::from_millis(100));
+        count = 0;
+        if n > 0 {
+            let event = unsafe { result.assume_init() };
+            ensure!(event.filter != libc::EVFILT_READ, "Scheduler disconnected");
+            if event.flags & libc::EV_ERROR != 0 {
+                ensure!(event.data == libc::ESRCH as isize, "Cannot monitor process");
+            }
+        }
     }
 }
 
@@ -263,40 +297,22 @@ pub fn run(spec: Spec, argv: Vec<OsString>) -> Result<i32> {
     drop(gate);
     let pid = child.id() as i32;
     let terminal = Foreground::handoff(pid);
-    let event = exit_event(pid);
-    let result = (|| -> Result<i32> {
-        let mut reply = service::request(&mut s, Request::Tick { pid: Some(pid) })?;
-        let mut started = false;
-        loop {
-            let sig = SIGNAL.load(Ordering::Relaxed);
-            if sig != 0 {
-                signal_group(pid, sig);
-                return Ok(128 + sig);
-            }
-            if let Some(code) = reply["stop"].as_i64() {
-                eprintln!(
-                    "dspatch: job {id} {}",
-                    if code == 124 {
-                        "timed out"
-                    } else {
-                        "cancelled"
-                    }
-                );
-                return Ok(code as i32);
-            }
-            if !started {
-                control.write_all(&[1])?;
-                started = true;
-            }
-            wait_event(event.as_ref());
-            if let Some(status) = child.try_wait()? {
-                return Ok(status
-                    .code()
-                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
-            }
-
-            reply = service::request(&mut s, Request::Tick { pid: None })?;
+    let mut registered = false;
+    let result = (|| -> Result<Option<i32>> {
+        let reply = service::request(&mut s, Request::Tick { pid: Some(pid) })?;
+        if let Some(code) = reply["stop"].as_i64() {
+            return Ok(Some(code as i32));
         }
+        ensure!(
+            reply["ok"] == true,
+            "Incompatible scheduler. Restart dspatch"
+        );
+        registered = true;
+        control.set_read_timeout(Some(REGISTRATION))?;
+        control.write_all(&[1])?;
+        control.read_exact(&mut [0])?;
+        let deadline = Instant::now() + Duration::from_secs(g.timeout);
+        supervise(&mut child, s.get_ref().as_raw_fd(), deadline)
     })();
     drop(control);
     drop(terminal);
@@ -313,9 +329,20 @@ pub fn run(spec: Spec, argv: Vec<OsString>) -> Result<i32> {
         let _ = child.wait();
     }
     cleanup(pid);
-    let final_reply = service::request(&mut s, Request::Done)?;
-    if let Some(stop) = final_reply["stop"].as_i64() {
-        return Ok(stop as i32);
+    let stop = if registered {
+        service::finish(&mut s)
+    } else {
+        None
+    };
+    // Cleanup can outlast the deadline after the leader has exited.
+    match (result, stop) {
+        (_, Some(125)) => Ok(125),
+        (Ok(Some(code)), _) => Ok(code),
+        (Ok(None), _) | (_, Some(124)) => {
+            eprintln!("dspatch: job {id} timed out");
+            Ok(124)
+        }
+        (Err(_), Some(code)) => Ok(code),
+        (Err(e), None) => Err(e).context("Supervisor failed"),
     }
-    result
 }

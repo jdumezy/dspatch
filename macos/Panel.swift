@@ -255,7 +255,7 @@ struct Panel: View {
             HStack {
                 Text("Jobs").font(.headline)
                 Spacer()
-                Text("\(s.active.count) running  ·  \(s.waiting.count) waiting")
+                Text("\(s.active.count) active  ·  \(s.waiting.count) waiting")
                     .foregroundStyle(.secondary).font(.caption.monospacedDigit())
             }
             if s.jobs.isEmpty {

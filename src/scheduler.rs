@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -7,27 +7,6 @@ use std::time::{Duration, Instant};
 pub struct Machine {
     pub cpu: u32,
     pub memory: u32, // GiB of unified memory
-}
-
-impl Machine {
-    pub fn detect() -> Self {
-        let cpu = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
-        let mut bytes = 0u64;
-        let mut size = size_of_val(&bytes);
-        unsafe {
-            libc::sysctlbyname(
-                c"hw.memsize".as_ptr(),
-                (&mut bytes as *mut u64).cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            );
-        }
-        Self {
-            cpu,
-            memory: ((bytes >> 30) as u32).max(1),
-        }
-    }
 }
 
 #[derive(Clone, Copy, ValueEnum, Serialize, Deserialize, Debug, PartialEq)]
@@ -171,7 +150,7 @@ pub enum Priority {
     High,
 }
 
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Spec {
     pub name: String,
     pub project: String,
@@ -185,7 +164,7 @@ pub struct Spec {
     pub wait: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Grant {
     pub cpu: u32,
     pub memory: u32,
@@ -195,16 +174,24 @@ pub struct Grant {
     pub timeout: u64,
 }
 
-#[derive(Debug)]
+pub const REGISTRATION: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Waiting,
+    Reserved(Instant),
+    Running(Instant),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Job {
     pub id: u64,
     pub spec: Spec,
     pub queued: Instant,
-    pub started: Option<Instant>,
+    pub phase: Phase,
     pub grant: Grant,
     pub stop: Option<i32>,
-    pub group: Option<i32>,
-    pub signalled: Option<Instant>,
+    nested: Option<Grant>,
     pub reason: &'static str,
 }
 
@@ -218,15 +205,54 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    pub fn new(machine: Machine, policy: Policy) -> Self {
+    pub fn new(machine: Machine, policy: Policy, now: Instant) -> Self {
         Self {
             machine,
             policy,
             jobs: vec![],
             pressure: "normal",
-            idle_since: Instant::now(),
+            idle_since: now,
             next: 1,
         }
+    }
+
+    pub fn job(&mut self, id: u64) -> Result<&mut Job> {
+        self.jobs
+            .iter_mut()
+            .find(|j| j.id == id)
+            .context("No such job")
+    }
+
+    pub fn cancel(&mut self, id: u64) -> Result<()> {
+        self.job(id)?.stop.get_or_insert(125);
+        Ok(())
+    }
+
+    pub fn inherit(&mut self, id: u64, spec: &Spec) -> Result<(Grant, bool, bool)> {
+        let j = self.job(id)?;
+        ensure!(
+            matches!(j.phase, Phase::Running(_)) && j.stop.is_none(),
+            "Parent lease is inactive"
+        );
+        ensure!(
+            !spec.bench || j.spec.bench,
+            "Use bench on the outer command"
+        );
+        ensure!(
+            spec.timeout.is_none() && spec.wait.is_none(),
+            "Set deadlines on the outer command"
+        );
+        let g = j.nested.get_or_insert(j.grant);
+        let cpu = spec.cpu.unwrap_or(g.cpu);
+        let memory = spec.memory.unwrap_or(g.memory);
+        ensure!(
+            (1..=g.cpu).contains(&cpu) && (1..=g.memory).contains(&memory) && (!spec.gpu || g.gpu),
+            "Nested job exceeds its parent reservation"
+        );
+        g.cpu = cpu;
+        g.memory = memory;
+        j.spec.cpu = spec.cpu.or(j.spec.cpu);
+        Ok((*g, j.spec.bench, j.spec.cpu.is_some()))
     }
 
     pub fn add(&mut self, spec: Spec, now: Instant) -> Result<u64> {
@@ -257,303 +283,172 @@ impl Scheduler {
             );
         }
         let id = self.next;
-        self.next += 1;
+        self.next = id.checked_add(1).context("Job ID exhausted")?;
         self.jobs.push(Job {
             id,
             spec,
             queued: now,
-            started: None,
+            phase: Phase::Waiting,
             grant: Grant::default(),
             stop: None,
-            group: None,
-            signalled: None,
+            nested: None,
             reason: "Queued",
         });
         Ok(id)
     }
 
+    pub fn start(&mut self, id: u64, now: Instant) -> Result<()> {
+        let job = self.job(id)?;
+        ensure!(
+            matches!(job.phase, Phase::Reserved(at) if now.duration_since(at)<REGISTRATION)
+                && job.stop.is_none(),
+            "Reservation expired or cancelled"
+        );
+        job.phase = Phase::Running(now);
+        job.reason = "";
+        Ok(())
+    }
+
     pub fn remove(&mut self, id: u64, now: Instant) {
-        let was_running = self.jobs.iter().any(|j| j.id == id && j.started.is_some());
+        let was_running = self
+            .jobs
+            .iter()
+            .any(|j| j.id == id && j.phase != Phase::Waiting);
         self.jobs.retain(|j| j.id != id);
-        if was_running && self.jobs.iter().all(|j| j.started.is_none()) {
+        if was_running && self.jobs.iter().all(|j| j.phase == Phase::Waiting) {
             self.idle_since = now;
         }
     }
 
-    // Eligible benchmarks drain shared work before admission.
     pub fn schedule(&mut self, now: Instant) {
-        let p = &self.policy;
-        let mut cpu = p.cpu;
-        let mut memory = p.memory;
-        let mut gpu = p.gpu;
-        let mut running = 0;
+        use std::cmp::Reverse;
+        let mut available = self.policy.clone();
         let mut exclusive = false;
         let mut queue = Vec::new();
         for (i, j) in self.jobs.iter_mut().enumerate() {
-            if let Some(start) = j.started {
-                if now.duration_since(start).as_secs() >= j.grant.timeout {
-                    j.stop.get_or_insert(124);
-                }
-                running += 1;
+            j.expire(now);
+            if j.phase != Phase::Waiting {
+                available.charge(j.grant);
                 exclusive |= j.spec.bench;
-                cpu = cpu.saturating_sub(j.grant.cpu);
-                memory = memory.saturating_sub(j.grant.memory);
-                gpu = gpu.saturating_sub(u32::from(j.grant.gpu));
-            } else {
-                let age = now.duration_since(j.queued).as_secs();
-                if age >= j.spec.wait.unwrap_or(3600) {
-                    j.stop.get_or_insert(75);
-                }
-                if j.stop.is_some() {
-                    continue;
-                }
+            } else if j.stop.is_none() {
                 let rank = match j.spec.priority {
                     Priority::High => 2,
                     Priority::Normal => 1,
                     Priority::Background => 0,
                 };
-                queue.push((std::cmp::Reverse(rank + age / 60), i));
-                j.reason = "Waiting for capacity";
-                let boost = j.spec.bench && p.boost;
-                let limit = if boost { self.machine.cpu } else { p.cpu };
-                j.grant = Grant {
-                    cpu: j
-                        .spec
-                        .cpu
-                        .unwrap_or(if j.spec.bench { limit } else { limit.min(4) }),
-                    memory: j.spec.memory.unwrap_or(p.memory.min(2)),
-                    gpu: j.spec.gpu,
-                    boost,
-                    quiet: !j.spec.bench
-                        && (p.profile == Profile::Quiet || j.spec.priority == Priority::Background),
-                    timeout: j.spec.timeout.unwrap_or(p.timeout),
-                };
+                let age = now.duration_since(j.queued).as_secs() / 60;
+                j.grant = self.policy.offer(&j.spec, self.machine);
+                queue.push((!j.spec.bench, Reverse(rank + age), i));
             }
         }
         queue.sort_unstable();
+        let p = &self.policy;
         let mut drain = false;
-        for (_, i) in &queue {
-            let j = &mut self.jobs[*i];
+        let mut reserve = false;
+        for &(_, _, i) in &queue {
+            let j = &mut self.jobs[i];
             let g = j.grant;
             j.reason = if p.paused {
                 "Queue paused"
             } else if p.pressure_guard && matches!(self.pressure, "warning" | "critical") {
                 "Memory pressure"
-            } else if exclusive {
-                "Benchmark running"
             } else if g.memory > p.memory {
                 "Above memory budget"
             } else if !g.boost && g.cpu > p.cpu {
                 "Above CPU budget"
             } else if !g.boost && g.gpu && p.gpu == 0 {
                 "GPU disabled"
-            } else {
-                ""
-            };
-            if j.reason.is_empty() && j.spec.bench {
-                if drain {
-                    j.reason = "Earlier benchmark";
-                    continue;
-                }
+            } else if exclusive {
+                "Benchmark running"
+            } else if drain && j.spec.bench {
+                "Earlier benchmark"
+            } else if drain {
+                "Benchmark pending"
+            } else if j.spec.bench {
                 drain = true;
-                if running > 0 {
-                    j.reason = "Draining active jobs";
+                if available.jobs < p.jobs {
+                    "Draining active jobs"
                 } else if now.duration_since(self.idle_since) < Duration::from_secs(p.settle.into())
                 {
-                    j.reason = "Settling before benchmark";
+                    "Settling before benchmark"
                 } else {
-                    j.started = Some(now);
                     exclusive = true;
+                    j.reserve(now)
                 }
-            }
-        }
-        let mut reserve = false;
-        for (_, i) in queue {
-            let j = &mut self.jobs[i];
-            if j.spec.bench || !j.reason.is_empty() {
-                continue;
-            }
-            let g = j.grant;
-            j.reason = if drain {
-                "Benchmark pending"
             } else if reserve {
                 "Earlier reservation"
-            } else if running >= p.jobs {
-                "Parallel job limit"
-            } else if g.cpu > cpu {
-                "Waiting for CPU"
-            } else if g.memory > memory {
-                "Waiting for memory"
-            } else if g.gpu && gpu == 0 {
-                "GPU busy"
+            } else if available.blocker(g).is_none() {
+                available.charge(g);
+                j.reserve(now)
             } else {
-                j.started = Some(now);
-                running += 1;
-                cpu -= g.cpu;
-                memory -= g.memory;
-                gpu -= u32::from(g.gpu);
+                reserve = now.duration_since(j.queued).as_secs() >= 60;
                 ""
             };
-            // Backfill for up to one minute.
-            if j.started.is_none() && now.duration_since(j.queued).as_secs() >= 60 {
-                reserve = true;
+        }
+        // Backfill can change which resource blocks an earlier request.
+        for (_, _, i) in queue {
+            let j = &mut self.jobs[i];
+            if j.reason.is_empty() {
+                j.reason = available.blocker(j.grant).unwrap_or("Waiting for capacity");
             }
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn queue() -> Scheduler {
-        let m = Machine {
-            cpu: 16,
-            memory: 32,
-        };
-        Scheduler::new(m, Policy::new(m))
+impl Job {
+    fn reserve(&mut self, now: Instant) -> &'static str {
+        self.phase = Phase::Reserved(now);
+        "Starting"
     }
-    fn job() -> Spec {
-        Spec {
-            name: "build".into(),
-            ..Default::default()
+
+    fn expire(&mut self, now: Instant) {
+        let (since, seconds, code) = match self.phase {
+            Phase::Waiting => (self.queued, self.spec.wait.unwrap_or(3600), 75),
+            Phase::Reserved(at) => (at, REGISTRATION.as_secs(), 75),
+            Phase::Running(at) => (at, self.grant.timeout, 124),
+        };
+        if now.duration_since(since).as_secs() >= seconds {
+            self.stop.get_or_insert(code);
         }
     }
-    #[test]
-    fn exclusive_drains_and_waits_for_cooldown() {
-        let mut q = queue();
-        let now = Instant::now();
-        q.add(job(), now).unwrap();
-        q.schedule(now);
-        q.add(
-            Spec {
-                bench: true,
-                ..job()
-            },
-            now,
-        )
-        .unwrap();
-        q.add(job(), now).unwrap();
-        q.schedule(now);
-        assert!(q.jobs[1..].iter().all(|j| j.started.is_none()));
-        q.remove(1, now);
-        q.schedule(now + Duration::from_secs(2));
-        assert!(q.jobs[0].started.is_none());
-        q.schedule(now + Duration::from_secs(3));
-        assert_eq!(q.jobs[0].grant.cpu, 16);
-        assert!(q.jobs[0].started.is_some());
-        assert!(q.jobs[1].started.is_none());
+}
+
+impl Policy {
+    fn offer(&self, s: &Spec, m: Machine) -> Grant {
+        let boost = s.bench && self.boost;
+        let limit = if boost { m.cpu } else { self.cpu };
+        Grant {
+            cpu: s.cpu.unwrap_or(if s.bench { limit } else { limit.min(4) }),
+            memory: s.memory.unwrap_or(self.memory.min(2)),
+            gpu: s.gpu,
+            boost,
+            quiet: !s.bench
+                && (self.profile == Profile::Quiet || s.priority == Priority::Background),
+            timeout: s.timeout.unwrap_or(self.timeout),
+        }
     }
-    #[test]
-    fn boost_never_skips_memory_or_pause() {
-        let mut q = queue();
-        let now = Instant::now();
-        q.policy.gpu = 0;
-        q.policy.settle = 0;
-        q.add(
-            Spec {
-                bench: true,
-                gpu: true,
-                memory: Some(18),
-                ..job()
-            },
-            now,
-        )
-        .unwrap();
-        q.schedule(now);
-        assert_eq!(q.jobs[0].reason, "Above memory budget");
-        q.policy.memory = 18;
-        q.policy.paused = true;
-        q.schedule(now);
-        assert!(q.jobs[0].started.is_none());
-        q.policy.paused = false;
-        q.pressure = "warning";
-        q.schedule(now);
-        assert!(q.jobs[0].started.is_none());
-        q.pressure = "normal";
-        q.policy.boost = false;
-        q.schedule(now);
-        assert_eq!(q.jobs[0].reason, "GPU disabled");
-        q.policy.boost = true;
-        q.schedule(now);
-        assert!(q.jobs[0].started.is_some());
+
+    fn charge(&mut self, g: Grant) {
+        self.cpu = self.cpu.saturating_sub(g.cpu);
+        self.memory = self.memory.saturating_sub(g.memory);
+        self.gpu = self.gpu.saturating_sub(u32::from(g.gpu));
+        self.jobs = self.jobs.saturating_sub(1);
     }
-    #[test]
-    fn atomic_capacity_and_age() {
-        let mut q = queue();
-        let now = Instant::now();
-        q.add(
-            Spec {
-                gpu: true,
-                priority: Priority::Background,
-                ..job()
-            },
-            now,
-        )
-        .unwrap();
-        q.add(
-            Spec {
-                gpu: true,
-                priority: Priority::High,
-                ..job()
-            },
-            now,
-        )
-        .unwrap();
-        q.add(
-            Spec {
-                memory: Some(15),
-                ..job()
-            },
-            now,
-        )
-        .unwrap();
-        q.add(job(), now).unwrap();
-        q.schedule(now);
-        assert!(q.jobs[1].started.is_some() && q.jobs[3].started.is_some());
-        assert!(q.jobs[0].started.is_none() && q.jobs[2].started.is_none());
-        let later = now + Duration::from_secs(180);
-        q.remove(2, later);
-        q.add(
-            Spec {
-                gpu: true,
-                priority: Priority::High,
-                ..job()
-            },
-            later,
-        )
-        .unwrap();
-        q.remove(4, later);
-        q.remove(3, later);
-        q.schedule(later);
-        assert!(q.jobs[0].started.is_some());
-        assert!(q.jobs[1].started.is_none());
-    }
-    #[test]
-    fn cutoff_does_not_release_before_reap() {
-        let mut q = queue();
-        q.policy.jobs = 1;
-        let now = Instant::now();
-        q.add(
-            Spec {
-                timeout: Some(2),
-                ..job()
-            },
-            now,
-        )
-        .unwrap();
-        q.add(job(), now).unwrap();
-        q.add(
-            Spec {
-                wait: Some(1),
-                ..job()
-            },
-            now,
-        )
-        .unwrap();
-        q.schedule(now);
-        q.schedule(now + Duration::from_secs(3));
-        assert_eq!(q.jobs[0].stop, Some(124));
-        assert_eq!(q.jobs[2].stop, Some(75));
-        assert!(q.jobs[1].started.is_none());
+
+    fn blocker(&self, g: Grant) -> Option<&'static str> {
+        if self.jobs == 0 {
+            Some("Parallel job limit")
+        } else if g.cpu > self.cpu {
+            Some("Waiting for CPU")
+        } else if g.memory > self.memory {
+            Some("Waiting for memory")
+        } else if g.gpu && self.gpu == 0 {
+            Some("GPU busy")
+        } else {
+            None
+        }
     }
 }
+
+#[cfg(test)]
+mod tests;

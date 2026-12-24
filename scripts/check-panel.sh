@@ -13,7 +13,7 @@ cleanup() {
     wait || true
     "$cli" shutdown >/dev/null 2>&1 || true
     rm -f "$DSPATCH_HOME"/{policy.json,service.lock,groups.lock,next-id}
-    rmdir "$DSPATCH_HOME"
+    rmdir "$DSPATCH_HOME/active" "$DSPATCH_HOME"
 }
 trap cleanup EXIT
 "$cli" status

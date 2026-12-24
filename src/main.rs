@@ -1,4 +1,5 @@
 mod agents;
+mod groups;
 mod runner;
 mod scheduler;
 mod service;

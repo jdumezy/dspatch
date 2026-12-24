@@ -1,7 +1,9 @@
+use crate::groups::{self, Group};
 use crate::scheduler::*;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Write},
@@ -25,6 +27,7 @@ pub enum Request {
     Cancel { id: u64 },
     Submit { spec: Spec },
     Tick { pid: Option<i32> },
+    Launch { id: u64 },
     Done,
     Shutdown,
 }
@@ -143,6 +146,37 @@ pub fn request(s: &mut Wire, req: Request) -> Result<Value> {
     Ok(v)
 }
 
+impl Machine {
+    pub fn detect() -> Self {
+        let cpu = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+        let mut bytes = 0u64;
+        let mut size = size_of_val(&bytes);
+        unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&mut bytes as *mut u64).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+        Self {
+            cpu,
+            memory: ((bytes >> 30) as u32).max(1),
+        }
+    }
+}
+
+pub fn finish(stream: &mut Wire) -> Option<i32> {
+    let grace = Some(Duration::from_millis(200));
+    let _ = stream.get_ref().set_read_timeout(grace);
+    let _ = stream.get_ref().set_write_timeout(grace);
+    let _ = write(stream, &Request::Done);
+    read::<Value>(stream).ok()?["stop"]
+        .as_i64()
+        .map(|code| code as i32)
+}
+
 fn pressure() -> &'static str {
     let mut n = 0i32;
     let mut size = size_of_val(&n);
@@ -164,35 +198,49 @@ fn pressure() -> &'static str {
 }
 
 fn snapshot(q: &Scheduler, now: Instant) -> Value {
-    let jobs: Vec<_> = q.jobs.iter().map(|j| json!({
-        "id":j.id, "name":j.spec.name, "project":j.spec.project, "agent":j.spec.agent, "bench":j.spec.bench,
-        "priority":j.spec.priority, "grant":j.grant, "reason":j.reason,
-        "state": if j.stop.is_some() {"stopping"} else if j.started.is_some() {"running"} else {"waiting"},
-        "elapsed":now.duration_since(j.started.unwrap_or(j.queued)).as_secs(),
-        "waited":j.started.unwrap_or(now).duration_since(j.queued).as_secs(),
-    })).collect();
+    let jobs: Vec<_> = q.jobs.iter().map(|j| {
+        let (state,since)=match j.phase {
+            Phase::Waiting=>("waiting",j.queued),
+            Phase::Reserved(at)=>("reserved",at),
+            Phase::Running(at)=>("running",at),
+        };
+        let waited=if j.phase==Phase::Waiting {now} else {since};
+        json!({
+            "id":j.id, "name":j.spec.name, "project":j.spec.project, "agent":j.spec.agent,
+            "bench":j.spec.bench, "priority":j.spec.priority, "grant":j.grant, "reason":j.reason,
+            "state": if j.stop.is_some() {"stopping"} else {state},
+            "elapsed":now.duration_since(since).as_secs(),
+            "waited":waited.duration_since(j.queued).as_secs(),
+        })
+    }).collect();
     json!({"machine":q.machine,"policy":q.policy,"pressure":q.pressure,"jobs":jobs,
         "version":env!("CARGO_PKG_VERSION")})
 }
 
-type Shared = Arc<Mutex<Scheduler>>;
+struct State {
+    queue: Scheduler,
+    groups: HashMap<u64, Group>,
+    dir: PathBuf,
+}
+type Shared = Arc<Mutex<State>>;
 
-// Disconnect cleanup retains the reservation until the group exits.
 struct Lease {
     id: u64,
-    queue: Shared,
-    pid: Option<i32>,
+    state: Shared,
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if let Some(pid) = self.pid {
-            crate::runner::cleanup(pid);
+        let mut state = self.state.lock().unwrap();
+        if let Some(group) = state.groups.remove(&self.id) {
+            let dir = state.dir.clone();
+            drop(state);
+            group.finish(&dir);
+            state = self.state.lock().unwrap();
         }
-        let mut q = self.queue.lock().unwrap();
         let now = Instant::now();
-        q.remove(self.id, now);
-        q.schedule(now);
+        state.queue.remove(self.id, now);
+        state.queue.schedule(now);
     }
 }
 
@@ -216,61 +264,22 @@ fn peer_pid(stream: &Wire) -> Result<i32> {
     Ok(peer)
 }
 
-fn owns_group(peer: i32, pid: i32) -> bool {
-    if pid <= 1 {
-        return false;
-    }
-    unsafe {
-        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-        let size = size_of::<libc::proc_bsdinfo>() as i32;
-        if libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        ) != size
-        {
-            return false;
-        }
-        let info = info.assume_init();
-        info.pbi_ppid == peer as u32 && info.pbi_pgid == pid as u32
-    }
-}
-
 fn handle(stream: &mut Wire, shared: Shared) -> Result<()> {
     let req: Request = read(stream)?;
-    let mut q = shared.lock().unwrap();
+    let mut state = shared.lock().unwrap();
     let now = Instant::now();
     if let Request::Submit { spec } = req {
         let peer = peer_pid(stream)?;
-        let group = unsafe { libc::getpgid(peer) };
-        ensure!(group > 0, "Submitting process is gone");
-        q.schedule(now);
-        if let Some(parent) = q.jobs.iter().find(|j| j.group == Some(group)) {
-            ensure!(parent.stop.is_none(), "Parent lease is ending");
-            ensure!(
-                !spec.bench || parent.spec.bench,
-                "Use bench on the outer command"
+        state.queue.schedule(now);
+        if let Some(id) = groups::parent(peer, &state.groups)? {
+            let (grant, bench, limit) = state.queue.inherit(id, &spec)?;
+            drop(state);
+            return write(
+                stream,
+                &json!({"id":id,"inherited":true,"bench":bench,"limit":limit,"grant":grant}),
             );
-            ensure!(
-                spec.timeout.is_none() && spec.wait.is_none(),
-                "Set deadlines on the outer command"
-            );
-            let mut grant = parent.grant;
-            ensure!(
-                spec.cpu.is_none_or(|n| (1..=grant.cpu).contains(&n))
-                    && spec.memory.is_none_or(|n| (1..=grant.memory).contains(&n))
-                    && (!spec.gpu || grant.gpu),
-                "Nested job exceeds its parent reservation"
-            );
-            grant.cpu = spec.cpu.unwrap_or(grant.cpu);
-            grant.memory = spec.memory.unwrap_or(grant.memory);
-            let reply = json!({"id":parent.id, "inherited":true, "bench":parent.spec.bench,
-                "limit":spec.cpu.is_some() || parent.spec.cpu.is_some(), "grant":grant});
-            drop(q);
-            return write(stream, &reply);
         }
+        let q = &mut state.queue;
         let dir = home()?;
         let id = q.add(spec, now)?;
         let tmp = dir.join("next-id.tmp");
@@ -280,51 +289,22 @@ fn handle(stream: &mut Wire, shared: Shared) -> Result<()> {
             q.remove(id, now);
             return Err(e.into());
         }
-        drop(q);
-        let mut lease = Lease {
-            id,
-            pid: None,
-            queue: shared,
-        };
-        loop {
-            let response = {
-                let mut q = lease.queue.lock().unwrap();
-                q.schedule(Instant::now());
-                let job = q.jobs.iter().find(|j| j.id == id).unwrap();
-                json!({"id":id, "stop":job.stop, "reason":job.reason,
-                    "grant":job.started.map(|_| job.grant)})
-            };
-            write(stream, &response)?;
-            match read(stream)? {
-                Request::Tick { pid } => {
-                    if let Some(pid) = pid {
-                        ensure!(
-                            !response["grant"].is_null()
-                                && lease.pid.is_none()
-                                && owns_group(peer, pid),
-                            "Invalid process group"
-                        );
-                        lease.pid = Some(pid);
-                        let mut q = lease.queue.lock().unwrap();
-                        q.jobs.iter_mut().find(|j| j.id == id).unwrap().group = Some(pid);
-                    }
-                }
-                Request::Done => {
-                    let stop = {
-                        let mut q = lease.queue.lock().unwrap();
-                        q.schedule(Instant::now());
-                        let job = q.jobs.iter_mut().find(|j| j.id == id).unwrap();
-                        job.group = None;
-                        job.stop
-                    };
-                    lease.pid = None;
-                    drop(lease);
-                    return write(stream, &json!({"ok":true,"stop":stop}));
-                }
-                _ => bail!("Expected lease heartbeat"),
-            }
-        }
+        drop(state);
+        return serve_lease(stream, peer, Lease { id, state: shared });
     }
+    if let Request::Launch { id } = req {
+        let peer = peer_pid(stream)?;
+        ensure!(
+            state.groups.get(&id).is_some_and(|group| group.pid == peer),
+            "Unregistered launcher"
+        );
+        state.queue.start(id, now)?;
+        drop(state);
+        return write(stream, &json!({"ok":true}));
+    }
+    let State {
+        queue: q, groups, ..
+    } = &mut *state;
     match req {
         Request::Update { patch } => {
             let policy = q.policy.update(patch, q.machine)?;
@@ -335,12 +315,14 @@ fn handle(stream: &mut Wire, shared: Shared) -> Result<()> {
             q.policy = policy;
         }
         Request::Cancel { id } => {
-            let j = q
-                .jobs
-                .iter_mut()
-                .find(|j| j.id == id)
-                .context("No such job")?;
-            j.stop.get_or_insert(125);
+            q.cancel(id)?;
+            if let Some(group) = groups.get_mut(&id) {
+                let j = q.job(id)?;
+                if matches!(j.phase, Phase::Running(_)) && j.stop == Some(125) {
+                    group.notify_cancel();
+                }
+                group.stop(now);
+            }
         }
         Request::Shutdown => {
             ensure!(q.jobs.is_empty(), "Jobs still active or queued");
@@ -352,9 +334,55 @@ fn handle(stream: &mut Wire, shared: Shared) -> Result<()> {
         _ => bail!("Invalid request"),
     }
     q.schedule(now);
-    let response = snapshot(&q, now);
-    drop(q);
+    let response = snapshot(q, now);
+    drop(state);
     write(stream, &response)
+}
+
+fn serve_lease(stream: &mut Wire, peer: i32, lease: Lease) -> Result<()> {
+    let id = lease.id;
+    loop {
+        let response = {
+            let mut s = lease.state.lock().unwrap();
+            s.queue.schedule(Instant::now());
+            let j = s.queue.job(id)?;
+            json!({"id":id,"stop":j.stop,"reason":j.reason,
+                "grant":(j.phase!=Phase::Waiting).then_some(j.grant)})
+        };
+        write(stream, &response)?;
+        match read(stream)? {
+            Request::Tick { pid: None } => (),
+            Request::Tick { pid: Some(pid) } => {
+                ensure!(
+                    !response["grant"].is_null() && response["stop"].is_null(),
+                    "No reservation"
+                );
+                let mut s = lease.state.lock().unwrap();
+                s.queue.schedule(Instant::now());
+                if let Some(stop) = s.queue.job(id)?.stop {
+                    drop(s);
+                    return write(stream, &json!({"stop":stop}));
+                }
+                let group = Group::register(peer, pid, &s.dir, stream.get_ref())?;
+                s.groups.insert(id, group);
+                break;
+            }
+            _ => bail!("Expected registration"),
+        }
+    }
+    write(stream, &json!({"ok":true}))?;
+    stream.get_mut().set_read_timeout(None)?;
+    ensure!(
+        matches!(read(stream)?, Request::Done),
+        "Expected completion"
+    );
+    let stop = {
+        let mut s = lease.state.lock().unwrap();
+        s.queue.schedule(Instant::now());
+        s.queue.job(id)?.stop
+    };
+    drop(lease);
+    write(stream, &json!({"ok":true,"stop":stop}))
 }
 
 pub fn serve() -> Result<()> {
@@ -372,6 +400,8 @@ pub fn serve() -> Result<()> {
     }
     let drain = barrier()?;
     drain.lock()?;
+    let active = dir.join("active");
+    groups::recover(&active)?;
     drop(drain);
     let machine = Machine::detect();
     let policy = match fs::read(dir.join("policy.json")) {
@@ -389,33 +419,34 @@ pub fn serve() -> Result<()> {
         fs::remove_file(&path)?;
     }
     let listener = UnixListener::bind(path)?;
-    let mut q = Scheduler::new(machine, policy);
+    let mut q = Scheduler::new(machine, policy, Instant::now());
     q.next = match fs::read_to_string(dir.join("next-id")) {
         Ok(value) => value.trim().parse()?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => 1,
         Err(e) => return Err(e.into()),
     };
     q.pressure = pressure();
-    let shared = Arc::new(Mutex::new(q));
+    let shared = Arc::new(Mutex::new(State {
+        queue: q,
+        groups: HashMap::new(),
+        dir: active,
+    }));
     let watcher = shared.clone();
     thread::spawn(move || {
         loop {
             thread::sleep(Duration::from_secs(1));
             let p = pressure();
-            let mut q = watcher.lock().unwrap();
+            let mut state = watcher.lock().unwrap();
+            let State {
+                queue: q, groups, ..
+            } = &mut *state;
             q.pressure = p;
             let now = Instant::now();
             q.schedule(now);
             // Suspended wrappers rely on the scheduler for termination.
             for job in &mut q.jobs {
-                if let (Some(_), Some(pid)) = (job.stop, job.group) {
-                    let sent = job.signalled.get_or_insert(now);
-                    let signal = if now.duration_since(*sent) >= Duration::from_secs(2) {
-                        libc::SIGKILL
-                    } else {
-                        libc::SIGTERM
-                    };
-                    crate::runner::signal_group(pid, signal);
+                if let (Some(_), Some(group)) = (job.stop, groups.get_mut(&job.id)) {
+                    group.stop(now);
                 }
             }
         }
