@@ -20,3 +20,5 @@ dspatch install codex --dry-run
 Manage agent instructions in Settings or remove `--dry-run` to install them for `codex`, `claude`, `gemini` (including Antigravity) or `mistral`.
 Use `dspatch uninstall <agent>` to remove them.
 Only wrapped commands participate, and memory reservations are estimates.
+
+dspatch is licensed under the [GNU General Public License, version 2 only](LICENSE) (`GPL-2.0-only`).
