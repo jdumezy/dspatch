@@ -7,18 +7,18 @@ struct Workloads: View {
     @State private var group = "Agent"
     @State private var expanded: Set<Int> = []
 
-    private func title(_ job: Snapshot.Job) -> String {
+    func sectionKey(_ job: Snapshot.Job) -> String? {
         switch group {
-        case "Agent": job.agent?.capitalized ?? "Unlabeled"
-        case "Project": job.project.isEmpty ? "No project" : job.project
-        default: ""
+        case "Agent": job.agent
+        case "Project": job.project.isEmpty ? nil : job.project
+        default: nil
         }
     }
 
     var body: some View {
         let state = activity.state
         let jobs = recent ? state?.recent ?? [] : (state?.active ?? []) + (state?.waiting ?? [])
-        let sections = Dictionary(grouping: jobs, by: title)
+        let sections = Dictionary(grouping: jobs, by: sectionKey)
         VStack(spacing: 10) {
             HStack {
                 Badge(instrument: .jobs)
@@ -45,12 +45,13 @@ struct Workloads: View {
                     Text("Job")
                 }.font(.caption).foregroundStyle(.secondary)
                 Divider()
-                ForEach(sections.keys.sorted(), id: \.self) { key in
+                ForEach(sections.keys.sorted { ($0 ?? "") < ($1 ?? "") }, id: \.self) { key in
                     let members = sections[key] ?? []
-                    if !key.isEmpty {
+                    if group != "None" {
                         HStack(spacing: 6) {
                             Image(systemName: group == "Agent" ? "person.crop.circle.fill" : "folder.fill").symbolRenderingMode(.hierarchical)
-                            Text(key).fontWeight(.semibold)
+                            Text(key ?? (group == "Agent" ? "Unlabeled" : "No project"))
+                                .fontWeight(.semibold).italic(key == nil)
                             Text("·  \(members.count)").foregroundStyle(.secondary)
                             Spacer()
                             if !recent && members.count > 1 {

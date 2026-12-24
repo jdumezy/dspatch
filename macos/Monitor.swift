@@ -30,6 +30,13 @@ final class Activity {
         return slow ? 2.5 : 1.5
     }
 
+    static func nextDeadline(from deadline: ContinuousClock.Instant, interval: Double,
+                             now: ContinuousClock.Instant) -> ContinuousClock.Instant {
+        let step = Duration.seconds(interval)
+        let next = deadline + step
+        return next > now ? next : now + step
+    }
+
     private func update() {
         guard visible && !paused else {
             task?.cancel()
@@ -39,7 +46,10 @@ final class Activity {
         guard task == nil else { return }
         task = Task { [weak self] in
             let sampler = Sampler()
+            let clock = ContinuousClock()
+            var deadline = clock.now
             while !Task.isCancelled {
+                if clock.now - deadline > .milliseconds(16) { deadline = clock.now }
                 do {
                     let (status, sample, workers) = try await sampler.next()
                     guard let self, !Task.isCancelled else { return }
@@ -53,7 +63,8 @@ final class Activity {
                     self?.error = error.localizedDescription
                 }
                 guard let interval = self?.sampleInterval else { return }
-                try? await Task.sleep(for: .seconds(interval), tolerance: .milliseconds(100))
+                deadline = Self.nextDeadline(from: deadline, interval: interval, now: clock.now)
+                try? await clock.sleep(until: deadline, tolerance: .milliseconds(2))
             }
         }
     }

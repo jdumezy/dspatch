@@ -26,22 +26,64 @@ struct TraceWindow {
     func x(_ time: Double, width: Double) -> Double {
         3 + (width - 6) * (1 - (end - time) / span)
     }
+}
 
-    // Hit testing uses the same horizontal interpolation as the layer animation.
-    func nearest(to pointer: Double, width: Double, now: Double, duration: Double) -> ActivitySample? {
-        guard width > 6, let first = samples.first else { return nil }
-        let previous = samples.dropLast().last?.time ?? end
-        let oldSpan = max(10, min(span, previous - first.time))
-        let moving = duration > 0 && end - previous <= Self.maxGap
-        let progress = moving ? min(1, max(0, (now - end) / duration)) : 1
-        func distance(_ sample: ActivitySample) -> Double {
-            let from = width - 3 - (width - 6) * max(0, previous - sample.time) / oldSpan
-            let to = x(sample.time, width: width)
-            return abs(pointer - (from + progress * (to - from)))
+struct TraceMotion {
+    let frame: TraceWindow
+    let previous: TraceWindow?
+    let points: [ActivitySample]
+    let start: Double
+    let duration: Double
+
+    init(_ frame: TraceWindow, from old: TraceWindow?, start: Double, duration: Double) {
+        self.frame = frame
+        self.start = start
+        self.duration = duration
+        previous = old.flatMap { duration > 0 && frame.follows($0) ? $0 : nil }
+        // Keep the outgoing edge until it has scrolled past the clip.
+        points = previous.map { $0.samples + frame.samples.suffix(1) } ?? frame.samples
+    }
+
+    func hit(at pointer: Double, width: Double, now: Double) -> (sample: ActivitySample?, next: Double?) {
+        guard width > 6 else { return (nil, nil) }
+        let progress = previous == nil ? 1 : min(1, max(0, (now - start) / duration))
+        let radius = 1.5 * (width - 6) / frame.span + 3
+        var distance = Double.infinity
+        var nearest: ActivitySample?
+        var next: Double?
+        var last: (from: Double, to: Double)?
+
+        // Only wake the tooltip at a midpoint or the edge of a gap.
+        func crossing(_ from: Double, _ to: Double) {
+            guard from != to else { return }
+            let t = (pointer - from) / (to - from)
+            if t > progress && t <= 1 {
+                next = min(next ?? .infinity, start + t * duration)
+            }
         }
-        guard let nearest = samples.min(by: { distance($0) < distance($1) }),
-              distance(nearest) <= 1.5 * (width - 6) / span + 3 else { return nil }
-        return nearest
+
+        for sample in points {
+            let to = frame.x(sample.time, width: width)
+            let from = previous.map { $0.x(min($0.end, sample.time), width: width) } ?? to
+            let delta = abs(pointer - (from + progress * (to - from)))
+            if delta <= distance {
+                nearest = sample
+                distance = delta
+            }
+            if progress < 1 {
+                if let last {
+                    if max(from - last.from, to - last.to) > 2 * radius {
+                        crossing(last.from + radius, last.to + radius)
+                        crossing(from - radius, to - radius)
+                    }
+                    crossing((last.from + from) / 2, (last.to + to) / 2)
+                } else {
+                    crossing(from - radius, to - radius)
+                }
+                last = (from, to)
+            }
+        }
+        return (distance <= radius ? nearest : nil, next)
     }
 }
 
@@ -115,7 +157,7 @@ private final class Ink {
         for layer in [gradient, stroke, dot] { parent.addSublayer(layer) }
     }
 
-    func draw(_ curve: Curve, from old: Curve?, color: CGColor, size: CGSize, duration: Double) {
+    func draw(_ curve: Curve, from old: Curve?, color: CGColor, size: CGSize, motion: TraceMotion) {
         let rect = CGRect(origin: .zero, size: size)
         gradient.frame = rect
         mask.frame = rect
@@ -136,7 +178,8 @@ private final class Ink {
             let animation = CABasicAnimation(keyPath: key)
             animation.fromValue = a
             animation.toValue = b
-            animation.duration = duration
+            animation.beginTime = motion.start
+            animation.duration = motion.duration
             animation.timingFunction = CAMediaTimingFunction(name: .linear)
             layer.add(animation, forKey: key)
         }
@@ -151,8 +194,13 @@ private struct Plot: NSViewRepresentable {
     let frame: TraceWindow
     let series: [(TraceKey, Color)]
     let duration: Double
+    let pointer: Double?
+    @Binding var selection: ActivitySample?
 
     final class Chart: NSView {
+        var motion: TraceMotion?
+        var hover: Task<Void, Never>?
+
         var current: Plot?
         var ink: [Ink] = []
         var lastSize: CGSize = .zero
@@ -166,23 +214,40 @@ private struct Plot: NSViewRepresentable {
         func render(from previous: TraceWindow?) {
             guard let current, bounds.width > 6, bounds.height > 6 else { return }
             let frame = current.frame
-            let move = previous.flatMap { old in
-                current.duration > 0 && lastSize == bounds.size && frame.follows(old) ? old : nil
+            let continuous = lastSize == bounds.size && current.series.allSatisfy { key, _ in
+                previous?.samples.last?[keyPath: key] != nil && frame.samples.last?[keyPath: key] != nil
             }
+            let motion = TraceMotion(frame, from: continuous ? previous : nil,
+                                     start: CACurrentMediaTime(), duration: current.duration)
+            self.motion = motion
             lastSize = bounds.size
-            // Keep the outgoing edge until it has scrolled past the clip.
-            let points = move.map { $0.samples + frame.samples.suffix(1) } ?? frame.samples
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
             appearance?.performAsCurrentDrawingAppearance {
                 for (paint, (key, color)) in zip(ink, current.series) {
-                    let old = move.map { Curve($0, points: points, key: key, size: bounds.size) }
-                    let curve = Curve(frame, points: points, key: key, size: bounds.size)
-                    paint.draw(curve, from: old, color: NSColor(color).cgColor, size: bounds.size, duration: current.duration)
+                    let old = motion.previous.map { Curve($0, points: motion.points, key: key, size: bounds.size) }
+                    let curve = Curve(frame, points: motion.points, key: key, size: bounds.size)
+                    paint.draw(curve, from: old, color: NSColor(color).cgColor, size: bounds.size, motion: motion)
                 }
             }
             CATransaction.commit()
+            track()
+        }
+
+        func track() {
+            hover?.cancel()
+            guard let current, let pointer = current.pointer, let motion else { return }
+            let width = bounds.width
+            hover = Task { @MainActor in
+                while !Task.isCancelled {
+                    let hit = motion.hit(at: pointer, width: width, now: CACurrentMediaTime())
+                    if current.selection?.time != hit.sample?.time { current.selection = hit.sample }
+                    guard let next = hit.next else { return }
+                    let delay = max(0, next - CACurrentMediaTime()) + 0.001
+                    try? await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(2))
+                }
+            }
         }
     }
 
@@ -197,10 +262,17 @@ private struct Plot: NSViewRepresentable {
     func updateNSView(_ chart: Chart, context: Context) {
         let old = chart.current
         let scheme = context.environment.colorScheme
-        guard old?.frame.end != frame.end || old?.duration != duration || scheme != chart.scheme else { return }
         chart.current = self
-        chart.scheme = scheme
-        chart.render(from: old?.frame)
+        if old?.frame.end != frame.end || old?.duration != duration || scheme != chart.scheme {
+            chart.scheme = scheme
+            chart.render(from: old?.frame)
+        } else if old?.pointer != pointer {
+            chart.track()
+        }
+    }
+
+    static func dismantleNSView(_ chart: Chart, coordinator: ()) {
+        chart.hover?.cancel()
     }
 }
 
@@ -210,13 +282,14 @@ struct Trace: View {
     var ceiling: Double? = 1
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var pointer: Double?
+    @State private var selection: ActivitySample?
 
     var body: some View {
         let frame = TraceWindow(activity.samples, range: activity.range, keys: series.map(\.0), ceiling: ceiling)
         let moving = activity.visible && !activity.paused && activity.error == nil && !reduced &&
             !ProcessInfo.processInfo.isLowPowerModeEnabled
         let duration = moving ? activity.sampleInterval : 0
-        Plot(frame: frame, series: series, duration: duration)
+        Plot(frame: frame, series: series, duration: duration, pointer: pointer, selection: $selection)
             .background {
                 Canvas { context, size in
                     var grid = Path()
@@ -229,11 +302,8 @@ struct Trace: View {
                 }
             }
             .overlay {
-                if let pointer {
+                if let pointer, let sample = selection {
                     Canvas { context, size in
-                        guard let sample = frame.nearest(to: pointer, width: size.width,
-                                                        now: ProcessInfo.processInfo.systemUptime,
-                                                        duration: duration) else { return }
                         let values = series.map { key, _ in
                             let v = sample[keyPath: key]
                             return ceiling == 1 ? percent(v) : bytesText(v, rate: ceiling == nil)
@@ -251,7 +321,9 @@ struct Trace: View {
             .onContinuousHover { phase in
                 switch phase {
                 case .active(let point): pointer = point.x
-                case .ended: pointer = nil
+                case .ended:
+                    pointer = nil
+                    selection = nil
                 }
             }
     }

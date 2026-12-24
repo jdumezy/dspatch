@@ -5,6 +5,7 @@ struct PanelCheck {
     @MainActor static func main() async throws {
         _ = NSApplication.shared
         checkTrace()
+        checkCadence()
         let live = Connection()
         let store = Store()
         let initial = try await live.send(.status)
@@ -52,6 +53,15 @@ struct PanelCheck {
             try await render(panel, mode)
         }
         let activity = Activity()
+        let workloads = Workloads(activity: activity)
+        let labels: [String?] = ["CI", "ci", "Unlabeled", nil, "CI"]
+        let jobs = labels.enumerated().map { index, label in
+            Snapshot.Job(id: index, elapsed: 0, pgid: nil, ended_ms: nil, grant: initial.active[0].grant,
+                         state: "running", name: "Build", project: "", reason: "", priority: "", agent: label, bench: false)
+        }
+        let groups = Dictionary(grouping: jobs, by: workloads.sectionKey)
+        precondition(groups.count == 4 && groups["CI"]?.count == 2)
+        precondition(groups["ci"]?.first?.id == 1 && groups["Unlabeled"]?.first?.id == 2 && groups[nil]?.first?.id == 3)
         activity.visible = true
         for _ in 0..<40 {
             if activity.samples.count >= 2 { break }
@@ -88,6 +98,14 @@ struct PanelCheck {
         print("SwiftUI and socket checks passed")
     }
 
+    @MainActor static func checkCadence() {
+        let start = ContinuousClock.now
+        let next = Activity.nextDeadline(from: start, interval: 1.5, now: start + .milliseconds(90))
+        precondition(next == start + .milliseconds(1500))
+        let late = next + .seconds(4)
+        precondition(Activity.nextDeadline(from: next, interval: 2.5, now: late) == late + .milliseconds(2500))
+    }
+
     static func checkTrace() {
         func window(_ times: [Double]) -> TraceWindow {
             let samples = times.map {
@@ -100,11 +118,25 @@ struct PanelCheck {
         let next = window([0, 1.5, 3, 4.5])
         precondition(next.follows(old))
         precondition(!window([3, 10]).follows(old))
-        precondition(next.nearest(to: 98, width: 106, now: 4.8, duration: 1.5)?.time == 3)
-        precondition(next.nearest(to: 98, width: 106, now: 4.8, duration: 0)?.time == 4.5)
+        let motion = TraceMotion(next, from: old, start: 5, duration: 1.5)
+        let hit = motion.hit(at: 98, width: 106, now: 5.3)
+        precondition(hit.sample?.time == 3 && hit.next == 6)
+        precondition(motion.hit(at: 98, width: 106, now: 6.01).sample?.time == 4.5)
+        let still = TraceMotion(next, from: old, start: 5, duration: 0).hit(at: 98, width: 106, now: 5)
+        precondition(still.sample?.time == 4.5 && still.next == nil)
         let full = window([0, 1.5, 60, 61.5])
         precondition(full.span == 60 && full.x(0, width: 206) < 0)
-        precondition(full.nearest(to: 100, width: 206, now: 63, duration: 1.5) == nil)
+        let gap = TraceMotion(full, from: nil, start: 62, duration: 1.5)
+        precondition(gap.hit(at: 100, width: 206, now: 63).sample == nil)
+        let movingGap = TraceMotion(full, from: window([0, 1.5, 60]), start: 62, duration: 1.5)
+        let edge = movingGap.hit(at: 193, width: 206, now: 62)
+        precondition(edge.sample == nil && edge.next != nil)
+        precondition(movingGap.hit(at: 193, width: 206, now: edge.next! + 0.01).sample?.time == 60)
+        let before = window([0, 40, 42, 44, 60, 62])
+        let after = window([0, 40, 42, 44, 60, 62, 64])
+        let rolling = TraceMotion(after, from: before, start: 64, duration: 2)
+        let x = (before.x(42, width: 206) + after.x(42, width: 206)) / 2
+        precondition(rolling.hit(at: x, width: 206, now: 65).sample?.time == 42)
     }
 
     @MainActor static func render(_ panel: some View, _ mode: String) async throws {
