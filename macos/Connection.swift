@@ -54,8 +54,7 @@ enum Operation: Sendable {
     }
 }
 
-// Socket I/O and cold starts stay off the UI thread. Only retry connection
-// setup, never replay a mutation whose reply may have been lost.
+// Retries apply only to connection setup.
 actor Connection {
     private func openStream() throws -> FileHandle {
         var address = sockaddr_un()

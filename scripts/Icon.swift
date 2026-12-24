@@ -1,6 +1,5 @@
 import AppKit
 
-// The three stacked planes match the menu bar glyph.
 let directory = URL(fileURLWithPath: CommandLine.arguments[1])
 for size in [16, 32, 128, 256, 512] {
     for scale in [1, 2] {
