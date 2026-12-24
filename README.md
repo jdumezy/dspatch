@@ -1,9 +1,7 @@
 # dspatch.
 
-A macOS menu bar app and CLI for sharing CPU workers, memory and GPU slots across local jobs.
+Share CPU workers, memory and GPU slots across local jobs on macOS 26 or newer.
 Benchmarks run alone after managed jobs finish.
-
-Build with Rust and the macOS 26 SDK or newer.
 
 ```sh
 ./scripts/build.sh
@@ -11,10 +9,11 @@ open build/dspatch.app
 export PATH="$PWD/target/release:$PATH"
 
 dspatch run --cpu 4 --mem 8G -- cargo build
-dspatch run --gpu --timeout 15m -- python3 train.py
 dspatch bench -- cargo bench
 dspatch status
+dspatch install codex --dry-run
 ```
 
-Only wrapped commands participate.
-Worker limits depend on tool support, and memory reservations are estimates.
+Remove `--dry-run` to install instructions for `codex`, `claude`, `gemini` (including Antigravity) or `mistral`.
+Use `dspatch uninstall <agent>` to remove them.
+Only wrapped commands participate, and memory reservations are estimates.

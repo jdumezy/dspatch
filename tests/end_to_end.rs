@@ -200,8 +200,9 @@ fn group_cleanup_on_disconnect_and_cancel() {
 #[test]
 fn copied_environment_cannot_reuse_another_group() {
     let c = Client::new();
-    let mut parent = c.spawn(&["run", "--cpu", "2", "sleep", "10"]);
+    let mut parent = c.spawn(&["run", "--agent", "codex", "--cpu", "2", "sleep", "10"]);
     c.until(|v| v["jobs"][0]["state"] == "running");
+    assert_eq!(c.status()["jobs"][0]["agent"], "codex");
     let id = c.status()["jobs"][0]["id"].to_string();
     let mut forged = c
         .cmd(&["bench", "--wait", "1s", "touch", "bypassed"])

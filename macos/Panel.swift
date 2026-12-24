@@ -105,6 +105,7 @@ struct JobRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(job.name).fontWeight(.medium)
+                    if let agent = job.agent { Text(agent).foregroundStyle(.tint).font(.caption) }
                     if !job.project.isEmpty { Text(job.project).foregroundStyle(.secondary) }
                 }
                 .lineLimit(1)

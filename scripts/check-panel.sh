@@ -17,8 +17,8 @@ cleanup() {
 }
 trap cleanup EXIT
 "$cli" status
-"$cli" run --name "Release build" -- sleep 20 &
+"$cli" run --agent codex --name "Release build" -- sleep 20 &
 sleep 0.25
-"$cli" bench --name "Benchmarks" -- sleep 20 &
+"$cli" bench --agent claude --name "Benchmarks" -- sleep 20 &
 sleep 0.25
 build/PanelCheck

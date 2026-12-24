@@ -165,7 +165,7 @@ fn pressure() -> &'static str {
 
 fn snapshot(q: &Scheduler, now: Instant) -> Value {
     let jobs: Vec<_> = q.jobs.iter().map(|j| json!({
-        "id":j.id, "name":j.spec.name, "project":j.spec.project, "bench":j.spec.bench,
+        "id":j.id, "name":j.spec.name, "project":j.spec.project, "agent":j.spec.agent, "bench":j.spec.bench,
         "priority":j.spec.priority, "grant":j.grant, "reason":j.reason,
         "state": if j.stop.is_some() {"stopping"} else if j.started.is_some() {"running"} else {"waiting"},
         "elapsed":now.duration_since(j.started.unwrap_or(j.queued)).as_secs(),

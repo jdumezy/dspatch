@@ -175,6 +175,7 @@ pub enum Priority {
 pub struct Spec {
     pub name: String,
     pub project: String,
+    pub agent: Option<String>,
     pub cpu: Option<u32>,
     pub memory: Option<u32>,
     pub gpu: bool,
@@ -229,6 +230,12 @@ impl Scheduler {
     }
 
     pub fn add(&mut self, spec: Spec, now: Instant) -> Result<u64> {
+        ensure!(
+            spec.agent
+                .as_deref()
+                .is_none_or(|a| !a.is_empty() && a.len() <= 48 && !a.contains(char::is_control)),
+            "Invalid agent label"
+        );
         ensure!(self.jobs.len() < 256, "Queue full");
         ensure!(
             !spec.name.is_empty() && spec.name.len() <= 512,

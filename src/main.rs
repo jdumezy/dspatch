@@ -1,3 +1,4 @@
+mod agents;
 mod runner;
 mod scheduler;
 mod service;
@@ -40,6 +41,10 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Add scheduling instructions to an agent profile
+    Install(agents::Integration),
+    /// Remove managed scheduling instructions
+    Uninstall(agents::Integration),
     /// Share capacity with other jobs
     Run(Run),
     /// Drain shared work and run exclusively
@@ -87,6 +92,8 @@ struct Run {
     wait: Option<u64>,
     #[arg(long, help = "Display label instead of the executable name")]
     name: Option<String>,
+    #[arg(long, help = "Agent label shown in the queue")]
+    agent: Option<String>,
     #[arg(trailing_var_arg = true, required = true)]
     argv: Vec<OsString>,
 }
@@ -109,6 +116,7 @@ impl Run {
             Spec {
                 name,
                 project,
+                agent: self.agent,
                 bench,
                 cpu: self.cpu,
                 memory: self.memory,
@@ -128,6 +136,8 @@ fn main_result() -> Result<i32> {
         .command
         .unwrap_or(Action::Status { json: false })
     {
+        Action::Install(opts) => return opts.apply(true),
+        Action::Uninstall(opts) => return opts.apply(false),
         Action::Serve => {
             service::serve()?;
             return Ok(0);
@@ -181,8 +191,12 @@ fn main_result() -> Result<i32> {
     );
     for j in v["jobs"].as_array().into_iter().flatten() {
         let g = &j["grant"];
+        let label = j["agent"]
+            .as_str()
+            .map(|name| format!("[{name}] "))
+            .unwrap_or_default();
         println!(
-            "#{}  {:8}  {}  {} CPU  {} GiB  {}s  {} / {}  {}",
+            "#{}  {:8}  {}  {} CPU  {} GiB  {}s  {label}{} / {}  {}",
             j["id"],
             j["state"].as_str().unwrap_or_default(),
             if j["bench"] == true { "bench" } else { "share" },

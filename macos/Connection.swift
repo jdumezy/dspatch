@@ -16,6 +16,7 @@ struct Snapshot: Decodable, Sendable {
         let id, elapsed: Int
         let grant: Grant
         let state, name, project, reason, priority: String
+        let agent: String?
         let bench: Bool
     }
     let policy: Policy
