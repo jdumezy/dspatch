@@ -109,3 +109,45 @@ fn shared_google_profile_and_link_protection() {
     );
     assert_eq!(fs::read_to_string(path).unwrap(), "");
 }
+
+#[test]
+fn doctor_reports_missing_stale_and_modified_rules_without_touching_them() {
+    let temp = tempfile::Builder::new()
+        .prefix("dspatch-doctor")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = temp.path();
+    let report = || {
+        let result = cli(home, "doctor", "--json").output().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let initial = report();
+    assert_eq!(initial["scheduler"], "stopped");
+    assert!(!home.join(".dspatch").exists());
+    assert!(
+        initial["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["state"] == "missing")
+    );
+    assert!(!home.join(".codex").exists());
+    assert!(
+        cli(home, "install", "codex")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(report()["agents"][0]["state"], "installed");
+    let file = home.join(".codex/AGENTS.md");
+    let stale = fs::read_to_string(&file)
+        .unwrap()
+        .replace(env!("CARGO_BIN_EXE_dspatch"), "/old/cli");
+    fs::write(&file, &stale).unwrap();
+    assert_eq!(report()["agents"][0]["state"], "outdated");
+    let edited = stale.replace("directly", "unwrapped");
+    fs::write(&file, &edited).unwrap();
+    assert_eq!(report()["agents"][0]["state"], "blocked");
+    assert_eq!(fs::read_to_string(file).unwrap(), edited);
+}

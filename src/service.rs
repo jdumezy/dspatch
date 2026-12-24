@@ -34,14 +34,14 @@ pub enum Request {
 
 pub type Wire = BufReader<UnixStream>;
 
-fn home() -> Result<PathBuf> {
+fn home(create: bool) -> Result<PathBuf> {
     let dir = if let Some(v) = env::var_os("DSPATCH_HOME") {
         PathBuf::from(v)
     } else {
         PathBuf::from(env::var_os("HOME").context("Missing HOME")?).join(".dspatch")
     };
     ensure!(dir.is_absolute(), "DSPATCH_HOME must be absolute");
-    if !dir.exists() {
+    if create && !dir.exists() {
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
             _ => {}
@@ -87,7 +87,7 @@ fn barrier() -> Result<fs::File> {
         .read(true)
         .write(true)
         .truncate(false)
-        .open(home()?.join("groups.lock"))?)
+        .open(home(false)?.join("groups.lock"))?)
 }
 
 pub fn hold_group() -> Result<fs::File> {
@@ -97,7 +97,8 @@ pub fn hold_group() -> Result<fs::File> {
 }
 
 pub fn connect(start: bool) -> Result<Wire> {
-    let path = home()?.join("service.sock");
+    let dir = home(start)?;
+    let path = dir.join("service.sock");
     match UnixStream::connect(&path) {
         Ok(s) => return wire(s),
         Err(e)
@@ -110,7 +111,7 @@ pub fn connect(start: bool) -> Result<Wire> {
     }
     let mut cmd = Command::new(env::current_exe()?);
     cmd.env_clear()
-        .env("DSPATCH_HOME", home()?)
+        .env("DSPATCH_HOME", dir)
         .arg("serve")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -213,7 +214,7 @@ fn snapshot(q: &Scheduler, now: Instant) -> Value {
             "waited":waited.duration_since(j.queued).as_secs(),
         })
     }).collect();
-    json!({"machine":q.machine,"policy":q.policy,"pressure":q.pressure,"jobs":jobs,
+    json!({"machine":q.machine,"policy":q.policy,"available":q.available(),"pressure":q.pressure,"jobs":jobs,
         "version":env!("CARGO_PKG_VERSION")})
 }
 
@@ -224,6 +225,19 @@ struct State {
 }
 type Shared = Arc<Mutex<State>>;
 
+pub fn epoch_ms() -> u64 {
+    std::time::SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn access(shared: &Shared) -> std::sync::MutexGuard<'_, State> {
+    let mut state = shared.lock().unwrap();
+    state.queue.policy.expire(epoch_ms());
+    state
+}
+
 struct Lease {
     id: u64,
     state: Shared,
@@ -231,12 +245,12 @@ struct Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = access(&self.state);
         if let Some(group) = state.groups.remove(&self.id) {
             let dir = state.dir.clone();
             drop(state);
             group.finish(&dir);
-            state = self.state.lock().unwrap();
+            state = access(&self.state);
         }
         let now = Instant::now();
         state.queue.remove(self.id, now);
@@ -266,7 +280,7 @@ fn peer_pid(stream: &Wire) -> Result<i32> {
 
 fn handle(stream: &mut Wire, shared: Shared) -> Result<()> {
     let req: Request = read(stream)?;
-    let mut state = shared.lock().unwrap();
+    let mut state = access(&shared);
     let now = Instant::now();
     if let Request::Submit { spec } = req {
         let peer = peer_pid(stream)?;
@@ -280,7 +294,7 @@ fn handle(stream: &mut Wire, shared: Shared) -> Result<()> {
             );
         }
         let q = &mut state.queue;
-        let dir = home()?;
+        let dir = home(false)?;
         let id = q.add(spec, now)?;
         let tmp = dir.join("next-id.tmp");
         if let Err(e) =
@@ -307,8 +321,8 @@ fn handle(stream: &mut Wire, shared: Shared) -> Result<()> {
     } = &mut *state;
     match req {
         Request::Update { patch } => {
-            let policy = q.policy.update(patch, q.machine)?;
-            let dir = home()?;
+            let policy = q.policy.update(patch, q.machine, epoch_ms())?;
+            let dir = home(false)?;
             let tmp = dir.join("policy.tmp");
             fs::write(&tmp, serde_json::to_vec_pretty(&policy)?)?;
             fs::rename(tmp, dir.join("policy.json"))?;
@@ -327,7 +341,7 @@ fn handle(stream: &mut Wire, shared: Shared) -> Result<()> {
         Request::Shutdown => {
             ensure!(q.jobs.is_empty(), "Jobs still active or queued");
             write(stream, &json!({"ok":true}))?;
-            let _ = fs::remove_file(home()?.join("service.sock"));
+            let _ = fs::remove_file(home(false)?.join("service.sock"));
             std::process::exit(0);
         }
         Request::Status => (),
@@ -343,7 +357,7 @@ fn serve_lease(stream: &mut Wire, peer: i32, lease: Lease) -> Result<()> {
     let id = lease.id;
     loop {
         let response = {
-            let mut s = lease.state.lock().unwrap();
+            let mut s = access(&lease.state);
             s.queue.schedule(Instant::now());
             let j = s.queue.job(id)?;
             json!({"id":id,"stop":j.stop,"reason":j.reason,
@@ -357,7 +371,7 @@ fn serve_lease(stream: &mut Wire, peer: i32, lease: Lease) -> Result<()> {
                     !response["grant"].is_null() && response["stop"].is_null(),
                     "No reservation"
                 );
-                let mut s = lease.state.lock().unwrap();
+                let mut s = access(&lease.state);
                 s.queue.schedule(Instant::now());
                 if let Some(stop) = s.queue.job(id)?.stop {
                     drop(s);
@@ -377,7 +391,7 @@ fn serve_lease(stream: &mut Wire, peer: i32, lease: Lease) -> Result<()> {
         "Expected completion"
     );
     let stop = {
-        let mut s = lease.state.lock().unwrap();
+        let mut s = access(&lease.state);
         s.queue.schedule(Instant::now());
         s.queue.job(id)?.stop
     };
@@ -386,7 +400,7 @@ fn serve_lease(stream: &mut Wire, peer: i32, lease: Lease) -> Result<()> {
 }
 
 pub fn serve() -> Result<()> {
-    let dir = home()?;
+    let dir = home(true)?;
     let lock = fs::File::options()
         .create(true)
         .write(true)
@@ -405,7 +419,11 @@ pub fn serve() -> Result<()> {
     drop(drain);
     let machine = Machine::detect();
     let policy = match fs::read(dir.join("policy.json")) {
-        Ok(bytes) => serde_json::from_slice::<Policy>(&bytes)?.update(Patch::default(), machine)?,
+        Ok(bytes) => serde_json::from_slice::<Policy>(&bytes)?.update(
+            Patch::default(),
+            machine,
+            epoch_ms(),
+        )?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Policy::new(machine),
         Err(e) => return Err(e.into()),
     };
@@ -436,7 +454,7 @@ pub fn serve() -> Result<()> {
         loop {
             thread::sleep(Duration::from_secs(1));
             let p = pressure();
-            let mut state = watcher.lock().unwrap();
+            let mut state = access(&watcher);
             let State {
                 queue: q, groups, ..
             } = &mut *state;

@@ -46,6 +46,11 @@ enum Action {
     Install(agents::Integration),
     /// Remove managed scheduling instructions
     Uninstall(agents::Integration),
+    /// Check the installed CLI, scheduler and agent instructions
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
     /// Share capacity with other jobs
     Run(Run),
     /// Drain shared work and run exclusively
@@ -55,7 +60,7 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Change the persistent resource policy
+    /// Change resource limits or apply a temporary profile
     Config(Patch),
     /// Stop admitting new work
     Pause,
@@ -108,7 +113,11 @@ impl Run {
                 .to_string_lossy()
                 .into_owned()
         });
-        let project = env::current_dir()?
+        let dir = env::current_dir()?;
+        let project = dir
+            .ancestors()
+            .find(|p| p.join(".git").exists())
+            .unwrap_or(&dir)
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
@@ -117,7 +126,7 @@ impl Run {
             Spec {
                 name,
                 project,
-                agent: self.agent,
+                agent: self.agent.or_else(agents::detect),
                 bench,
                 cpu: self.cpu,
                 memory: self.memory,
@@ -137,6 +146,7 @@ fn main_result() -> Result<i32> {
         .command
         .unwrap_or(Action::Status { json: false })
     {
+        Action::Doctor { json } => return agents::doctor(json),
         Action::Install(opts) => return opts.apply(true),
         Action::Uninstall(opts) => return opts.apply(false),
         Action::Serve => {
@@ -190,6 +200,15 @@ fn main_result() -> Result<i32> {
         p["jobs"],
         v["pressure"].as_str().unwrap_or_default()
     );
+    if let Some(until) = p["temporary"]["until_ms"].as_u64() {
+        let remaining = until.saturating_sub(service::epoch_ms()).div_ceil(1000);
+        println!(
+            "Restoring {} in {remaining}s",
+            p["temporary"]["restore"]["profile"]
+                .as_str()
+                .unwrap_or_default()
+        );
+    }
     for j in v["jobs"].as_array().into_iter().flatten() {
         let g = &j["grant"];
         let label = j["agent"]

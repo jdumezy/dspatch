@@ -11,9 +11,11 @@ export PATH="$HOME/.local/bin:$PATH"
 dspatch run --cpu 4 --mem 8G -- cargo build
 dspatch bench -- cargo bench
 dspatch status
+dspatch config --profile quiet --for 30m
+dspatch doctor
 dspatch install codex --dry-run
 ```
 
-Remove `--dry-run` to install instructions for `codex`, `claude`, `gemini` (including Antigravity) or `mistral`.
+Manage agent instructions in Settings or remove `--dry-run` to install them for `codex`, `claude`, `gemini` (including Antigravity) or `mistral`.
 Use `dspatch uninstall <agent>` to remove them.
 Only wrapped commands participate, and memory reservations are estimates.

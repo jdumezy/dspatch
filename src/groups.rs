@@ -18,7 +18,7 @@ pub struct Group {
     client: Option<std::os::unix::net::UnixStream>,
 }
 
-fn info(pid: i32) -> Option<libc::proc_bsdinfo> {
+pub fn info(pid: i32) -> Option<libc::proc_bsdinfo> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = size_of::<libc::proc_bsdinfo>() as i32;
     unsafe {

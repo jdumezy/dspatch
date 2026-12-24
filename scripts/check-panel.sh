@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 mkdir -p build
 cargo build --locked
 xcrun swiftc -swift-version 6 -parse-as-library -target "$(uname -m)-apple-macos26.0" \
-    macos/Connection.swift macos/Panel.swift tests/PanelCheck.swift -o build/PanelCheck
+    macos/Connection.swift macos/Controls.swift macos/Integrations.swift macos/Panel.swift tests/PanelCheck.swift -o build/PanelCheck
 export DSPATCH_HOME="$(mktemp -d /tmp/dspatch-panel.XXXXXX)"
 cli=target/debug/dspatch
 cleanup() {
@@ -13,6 +13,10 @@ cleanup() {
     wait || true
     "$cli" shutdown >/dev/null 2>&1 || true
     rm -f "$DSPATCH_HOME"/{policy.json,service.lock,groups.lock,next-id}
+    if [[ -d "$DSPATCH_HOME/.codex" ]]; then
+        rm -f "$DSPATCH_HOME/.codex/AGENTS.md"
+        rmdir "$DSPATCH_HOME/.codex"
+    fi
     rmdir "$DSPATCH_HOME/active" "$DSPATCH_HOME"
 }
 trap cleanup EXIT
@@ -21,4 +25,5 @@ trap cleanup EXIT
 sleep 0.25
 "$cli" bench --agent claude --name "Benchmarks" -- sleep 20 &
 sleep 0.25
-build/PanelCheck
+export HOME="$DSPATCH_HOME" CODEX_HOME="$DSPATCH_HOME/.codex" CLAUDE_CONFIG_DIR="$DSPATCH_HOME/.claude" VIBE_HOME="$DSPATCH_HOME/.vibe"
+DSPATCH_TEST_CLI="$PWD/$cli" build/PanelCheck

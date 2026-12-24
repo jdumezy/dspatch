@@ -3,7 +3,17 @@ import Darwin
 
 struct Snapshot: Decodable, Sendable {
     struct Machine: Decodable { let cpu, memory: Int }
+    struct Limits: Decodable {
+        let profile: String
+        let cpu, memory, jobs, gpu: Int
+    }
+    struct Timer: Decodable {
+        let restore: Limits
+        let until_ms: Int
+    }
     struct Policy: Decodable {
+        let temporary: Timer?
+        let custom: Limits?
         let profile: String
         let cpu, memory, jobs, gpu, settle, timeout: Int
         let paused, boost, pressure_guard: Bool
@@ -20,6 +30,7 @@ struct Snapshot: Decodable, Sendable {
         let bench: Bool
     }
     let policy: Policy
+    let available: Limits
     let machine: Machine
     let jobs: [Job]
     let pressure, version: String
@@ -40,6 +51,8 @@ enum Operation: Sendable {
     case set(String, Int)
     case toggle(String, Bool)
     case preset(String)
+    case timed(String, Int)
+    case restore
     case cancel(Int)
 
     var payload: [String: Any] {
@@ -49,6 +62,8 @@ enum Operation: Sendable {
         case .set(let key, let value): patch = [key: value]
         case .toggle(let key, let value): patch = [key: value]
         case .preset(let value): patch = ["profile": value]
+        case .timed(let name, let seconds): patch = ["profile": name, "duration": seconds]
+        case .restore: patch = ["restore": true]
         case .cancel(let id): return ["op": "cancel", "id": id]
         }
         return ["op": "update", "patch": patch]

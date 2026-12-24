@@ -9,137 +9,8 @@ pub struct Machine {
     pub memory: u32, // GiB of unified memory
 }
 
-#[derive(Clone, Copy, ValueEnum, Serialize, Deserialize, Debug, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum Profile {
-    Quiet,
-    Balanced,
-    Performance,
-    Max,
-    Custom,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Policy {
-    pub profile: Profile,
-    pub cpu: u32,
-    pub memory: u32,
-    pub gpu: u32,
-    pub jobs: u32,
-    pub boost: bool,
-    pub paused: bool,
-    pub settle: u32,
-    pub timeout: u64,
-    pub pressure_guard: bool,
-}
-
-impl Policy {
-    pub fn new(machine: Machine) -> Self {
-        let mut p = Self {
-            profile: Profile::Balanced,
-            cpu: 1,
-            memory: 1,
-            gpu: 1,
-            jobs: 1,
-            boost: true,
-            paused: false,
-            settle: 3,
-            timeout: 1800,
-            pressure_guard: true,
-        };
-        p.preset(Profile::Balanced, machine);
-        p
-    }
-
-    fn preset(&mut self, profile: Profile, m: Machine) {
-        let (cpu, memory, jobs, gpu) = match profile {
-            Profile::Quiet => (m.cpu / 4, m.memory / 4, 1, 0),
-            Profile::Balanced => (m.cpu / 2, m.memory / 2, 3, 1),
-            Profile::Performance => (m.cpu.saturating_sub(2), m.memory * 3 / 4, 6, 1),
-            Profile::Max => (m.cpu, m.memory.saturating_sub(2), m.cpu, 2),
-            Profile::Custom => return,
-        };
-        self.profile = profile;
-        self.cpu = cpu.max(1);
-        self.memory = memory.max(1);
-        self.jobs = jobs.min(m.cpu);
-        self.gpu = gpu;
-    }
-
-    pub fn update(&self, patch: Patch, m: Machine) -> Result<Self> {
-        let mut p = self.clone();
-        if let Some(profile) = patch.profile {
-            p.preset(profile, m);
-        }
-        if patch.cpu.is_some()
-            || patch.memory.is_some()
-            || patch.jobs.is_some()
-            || patch.gpu.is_some()
-        {
-            p.profile = Profile::Custom;
-        }
-        macro_rules! assign {
-            ($($name:ident),*) => { $(if let Some(v) = patch.$name { p.$name = v; })* };
-        }
-        assign!(
-            cpu,
-            memory,
-            jobs,
-            gpu,
-            boost,
-            settle,
-            timeout,
-            pressure_guard,
-            paused
-        );
-        ensure!(
-            (1..=m.cpu).contains(&p.cpu),
-            "CPU workers must be between 1 and {}",
-            m.cpu
-        );
-        ensure!(
-            (1..=m.memory).contains(&p.memory),
-            "Memory must be between 1 and {} GiB",
-            m.memory
-        );
-        ensure!(
-            (1..=m.cpu).contains(&p.jobs),
-            "Parallel jobs must be between 1 and {}",
-            m.cpu
-        );
-        ensure!(p.gpu <= 8, "GPU jobs must be between 0 and 8");
-        ensure!(p.settle <= 300, "Settle time must be 0 to 300 seconds");
-        ensure!(
-            (1..=604800).contains(&p.timeout),
-            "Timeout must be between 1s and 7d"
-        );
-        Ok(p)
-    }
-}
-
-#[derive(Default, Debug, Serialize, Deserialize, clap::Args)]
-pub struct Patch {
-    #[arg(long, value_enum)]
-    pub profile: Option<Profile>,
-    #[arg(long)]
-    pub cpu: Option<u32>,
-    #[arg(long, alias="mem", value_parser=crate::memory, value_name="GiB")]
-    pub memory: Option<u32>,
-    #[arg(long)]
-    pub gpu: Option<u32>,
-    #[arg(long)]
-    pub jobs: Option<u32>,
-    #[arg(long)]
-    pub boost: Option<bool>,
-    #[arg(long, help = "Idle seconds before an exclusive benchmark")]
-    pub settle: Option<u32>,
-    #[arg(long, value_parser=crate::duration)]
-    pub timeout: Option<u64>,
-    #[arg(long)]
-    pub pressure_guard: Option<bool>,
-    #[arg(skip)]
-    pub paused: Option<bool>,
-}
+mod policy;
+pub use policy::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -320,9 +191,19 @@ impl Scheduler {
         }
     }
 
+    pub fn available(&self) -> Limits {
+        let mut free = self.policy.limits;
+        for job in &self.jobs {
+            if job.phase != Phase::Waiting {
+                free.charge(job.grant);
+            }
+        }
+        free
+    }
+
     pub fn schedule(&mut self, now: Instant) {
         use std::cmp::Reverse;
-        let mut available = self.policy.clone();
+        let mut available = self.policy.limits;
         let mut exclusive = false;
         let mut queue = Vec::new();
         for (i, j) in self.jobs.iter_mut().enumerate() {
@@ -352,11 +233,11 @@ impl Scheduler {
                 "Queue paused"
             } else if p.pressure_guard && matches!(self.pressure, "warning" | "critical") {
                 "Memory pressure"
-            } else if g.memory > p.memory {
+            } else if g.memory > p.limits.memory {
                 "Above memory budget"
-            } else if !g.boost && g.cpu > p.cpu {
+            } else if !g.boost && g.cpu > p.limits.cpu {
                 "Above CPU budget"
-            } else if !g.boost && g.gpu && p.gpu == 0 {
+            } else if !g.boost && g.gpu && p.limits.gpu == 0 {
                 "GPU disabled"
             } else if exclusive {
                 "Benchmark running"
@@ -366,7 +247,7 @@ impl Scheduler {
                 "Benchmark pending"
             } else if j.spec.bench {
                 drain = true;
-                if available.jobs < p.jobs {
+                if available.jobs < p.limits.jobs {
                     "Draining active jobs"
                 } else if now.duration_since(self.idle_since) < Duration::from_secs(p.settle.into())
                 {
@@ -416,18 +297,20 @@ impl Job {
 impl Policy {
     fn offer(&self, s: &Spec, m: Machine) -> Grant {
         let boost = s.bench && self.boost;
-        let limit = if boost { m.cpu } else { self.cpu };
+        let limit = if boost { m.cpu } else { self.limits.cpu };
         Grant {
             cpu: s.cpu.unwrap_or(if s.bench { limit } else { limit.min(4) }),
-            memory: s.memory.unwrap_or(self.memory.min(2)),
+            memory: s.memory.unwrap_or(self.limits.memory.min(2)),
             gpu: s.gpu,
             boost,
             quiet: !s.bench
-                && (self.profile == Profile::Quiet || s.priority == Priority::Background),
+                && (self.limits.profile == Profile::Quiet || s.priority == Priority::Background),
             timeout: s.timeout.unwrap_or(self.timeout),
         }
     }
+}
 
+impl Limits {
     fn charge(&mut self, g: Grant) {
         self.cpu = self.cpu.saturating_sub(g.cpu);
         self.memory = self.memory.saturating_sub(g.memory);

@@ -566,3 +566,74 @@ fn suspended_wrapper_retains_cancel_status_after_release() {
     drop(stopped);
     assert_eq!(child.wait().unwrap().code(), Some(125));
 }
+
+#[test]
+fn timed_profile_survives_restart_and_releases_waiters() {
+    let c = Client::new();
+    c.ok(&["config", "--gpu", "1", "--mem", "5G"]);
+    c.ok(&["config", "--profile", "quiet", "--for", "2s"]);
+    c.ok(&["shutdown"]);
+    wait_until(|| !c.0.path().join("private/service.sock").exists());
+    let mut job = c.spawn(&["run", "--gpu", "--mem", "3G", "true"]);
+    c.until(|v| v["jobs"][0]["reason"] == "GPU disabled");
+    c.until(|v| v["policy"]["temporary"].is_null());
+    assert!(job.wait().unwrap().success());
+    let policy = &c.status()["policy"];
+    assert_eq!(policy["memory"], 5);
+    assert_eq!(policy["profile"], "custom");
+    c.ok(&["config", "--profile", "quiet", "--for", "30m"]);
+    c.ok(&["config", "--restore"]);
+    assert_eq!(c.status()["policy"], *policy);
+}
+
+#[test]
+fn reservations_reduce_free_capacity_and_detect_project() {
+    let c = Client::new();
+    c.ok(&["config", "--mem", "8G", "--gpu", "1"]);
+    let root = c.0.path().join("example");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let mut job = c
+        .cmd(&[
+            "run", "--cpu", "1", "--mem", "3G", "--gpu", "--agent", "chosen", "sleep", "10",
+        ])
+        .current_dir(root.join("src"))
+        .env("CLAUDECODE", "1")
+        .spawn()
+        .unwrap();
+    c.until(|v| v["jobs"][0]["state"] == "running");
+    let v = c.status();
+    assert_eq!(v["jobs"][0]["project"], "example");
+    assert_eq!(v["jobs"][0]["agent"], "chosen");
+    assert_eq!(v["available"]["cpu"], 1);
+    assert_eq!(v["available"]["memory"], 5);
+    assert_eq!(v["available"]["gpu"], 0);
+    assert_eq!(v["available"]["jobs"], 1);
+    c.ok(&["config", "--mem", "2G"]);
+    assert_eq!(c.status()["available"]["memory"], 0);
+    c.ok(&["cancel", "1"]);
+    assert_eq!(job.wait().unwrap().code(), Some(125));
+    c.until(|v| v["available"]["memory"] == 2);
+}
+
+#[test]
+fn session_labels_precede_process_ancestry() {
+    let c = Client::new();
+    let exe = env!("CARGO_BIN_EXE_dspatch");
+    for (key, label) in [
+        ("CLAUDECODE", "claude"),
+        ("GEMINI_CLI", "gemini"),
+        ("CODEX_THREAD_ID", "codex"),
+    ] {
+        let out = c
+            .cmd(&["run", exe, "status", "--json"])
+            .env_remove("CLAUDECODE")
+            .env_remove("GEMINI_CLI")
+            .env(key, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["jobs"][0]["agent"], label);
+    }
+}

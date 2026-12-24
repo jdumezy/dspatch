@@ -3,9 +3,11 @@ import SwiftUI
 @MainActor @Observable
 final class Store {
     private let connection = Connection()
+    var manager = AgentManager()
     var snapshot: Snapshot?
     var problem: String?
     var settings = false
+    var integrations = false
     private var revision = 0
 
     func send(_ action: Operation) {
@@ -52,40 +54,6 @@ struct RoundButton: View {
         .buttonStyle(.glass)
         .buttonBorderShape(.circle)
         .help(title)
-    }
-}
-
-struct Capacity: View {
-    let title: String
-    let icon: String
-    let value: Int
-    let min: Int
-    let max: Int
-    var unit = ""
-    var commit: (Int) -> Void
-    @State private var draft: Double?
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon)
-                .foregroundStyle(.secondary)
-                .frame(width: 18)
-            Text(title).frame(width: 66, alignment: .leading)
-            Slider(value: Binding(get: { draft ?? Double(value) }, set: { draft = $0.rounded() }),
-                   in: Double(min)...Double(Swift.max(min + 1, max))) { editing in
-                if !editing, let draft {
-                    commit(Int(draft))
-                    self.draft = nil
-                }
-            }
-            .disabled(max <= min)
-            .accessibilityLabel(title)
-            Text("\(Int(draft ?? Double(value)))\(unit)")
-                .monospacedDigit()
-                .fontWeight(.medium)
-                .frame(width: 55, alignment: .trailing)
-        }
-        .frame(height: 27)
     }
 }
 
@@ -147,10 +115,12 @@ struct Panel: View {
                 }
             }
             if let state = store.snapshot {
-                if store.settings {
+                if store.integrations {
+                    Integrations(manager: store.manager)
+                } else if store.settings {
                     settings(state)
                 } else {
-                    capacity(state)
+                    Controls(state: state, send: store.send)
                     jobs(state)
                 }
             } else if store.problem == nil {
@@ -183,8 +153,10 @@ struct Panel: View {
     var header: some View {
         HStack(spacing: 9) {
             if store.settings {
-                RoundButton(title: "Back", symbol: "chevron.left") { store.settings = false }
-                Text("Settings").font(.title3.weight(.semibold))
+                RoundButton(title: "Back", symbol: "chevron.left") {
+                    if store.integrations { store.integrations = false } else { store.settings = false }
+                }
+                Text(store.integrations ? "Agent integrations" : "Settings").font(.title3.weight(.semibold))
             } else {
                 Image(systemName: "square.stack.3d.up.fill")
                     .symbolRenderingMode(.hierarchical).foregroundStyle(.tint)
@@ -205,47 +177,6 @@ struct Panel: View {
                 RoundButton(title: "Settings", symbol: "gearshape") { store.settings = true }
             }
             if store.settings { Spacer() }
-        }
-    }
-
-    func capacity(_ state: Snapshot) -> some View {
-        let p = state.policy
-        return VStack(spacing: 12) {
-            HStack(spacing: 2) {
-                ForEach(["quiet", "balanced", "performance", "max"], id: \.self) { name in
-                    let selected = p.profile == name
-                    Button {
-                        store.send(.preset(name))
-                    } label: {
-                        Text(name.capitalized)
-                            .font(.system(size: 12, weight: selected ? .semibold : .regular))
-                            .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-                            .padding(.horizontal, 10)
-                            .frame(maxWidth: .infinity, minHeight: 28)
-                            .fixedSize(horizontal: name == "performance", vertical: false)
-                            .contentShape(.capsule)
-                    }
-                    .buttonStyle(.plain)
-                    .glassEffect(selected ? .regular.interactive() : .identity, in: .capsule)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
-            }
-            .padding(3)
-            .background(.quaternary.opacity(0.65), in: .capsule)
-            VStack(spacing: 6) {
-                Capacity(title: "CPU", icon: "cpu", value: p.cpu, min: 1, max: state.machine.cpu) {
-                    store.send(.set("cpu", $0))
-                }
-                Capacity(title: "Memory", icon: "memorychip", value: p.memory, min: 1, max: state.machine.memory, unit: " GiB") {
-                    store.send(.set("memory", $0))
-                }
-                Capacity(title: "GPU jobs", icon: "square.grid.3x3", value: p.gpu, min: 0, max: 8) {
-                    store.send(.set("gpu", $0))
-                }
-                Capacity(title: "Parallel", icon: "rectangle.stack", value: p.jobs, min: 1, max: state.machine.cpu) {
-                    store.send(.set("jobs", $0))
-                }
-            }.padding(.horizontal, 3)
         }
     }
 
@@ -320,6 +251,13 @@ struct Panel: View {
                     }
                 }.labelsHidden().fixedSize()
             }
+            Button { store.integrations = true } label: {
+                HStack {
+                    Label("Agent integrations", systemImage: "terminal")
+                    Spacer()
+                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                }.contentShape(.rect)
+            }.buttonStyle(.plain)
             Text("dspatch \(s.version)  ·  \(s.machine.cpu) cores  ·  \(s.machine.memory) GiB")
                 .font(.caption).foregroundStyle(.secondary)
         }
