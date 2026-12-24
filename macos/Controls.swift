@@ -2,7 +2,7 @@ import SwiftUI
 
 struct Capacity: View {
     let title: String
-    let icon: String
+    let icon: Instrument
     let value: Int
     let free: Int
     let min: Int
@@ -27,9 +27,7 @@ struct Capacity: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: icon)
-                .foregroundStyle(.secondary)
-                .frame(width: 18)
+            Badge(instrument: icon, size: 20)
             Text(title).frame(width: 63, alignment: .leading)
             let lower = Swift.min(max, Swift.max(min, step))
             let upper = Swift.max(lower, max / step * step)
@@ -81,6 +79,8 @@ struct Capacity: View {
 struct Controls: View {
     let state: Snapshot
     let send: (Operation) -> Void
+    @Namespace private var selection
+    @Environment(\.accessibilityReduceMotion) private var reduced
     private let names = ["quiet", "balanced", "performance", "max", "custom"]
 
     var body: some View {
@@ -101,12 +101,18 @@ struct Controls: View {
                             .contentShape(.capsule)
                     }
                     .buttonStyle(.plain)
-                    .glassEffect(selected ? .regular.interactive() : .identity, in: .capsule)
+                    .background {
+                        if selected {
+                            Capsule().fill(.clear).glassEffect(.regular.interactive(), in: .capsule)
+                                .matchedGeometryEffect(id: "profile", in: selection)
+                        }
+                    }
                     .accessibilityAddTraits(selected ? .isSelected : [])
                     .disabled(name == "custom" && p.custom == nil)
                     .help(name == "custom" && p.custom == nil ? "Edit a limit to save a custom profile" : name.capitalized)
                 }
             }
+            .animation(reduced ? nil : .snappy(duration: 0.26), value: p.profile)
             .padding(3)
             .background(.quaternary.opacity(0.65), in: .capsule)
             VStack(spacing: 6) {
@@ -143,16 +149,16 @@ struct Controls: View {
                     }
                     .font(.caption).foregroundStyle(.tint)
                 }
-                Capacity(title: "CPU", icon: "cpu", value: p.cpu, free: free.cpu, min: 1, max: state.machine.cpu) {
+                Capacity(title: "CPU", icon: .cpu, value: p.cpu, free: free.cpu, min: 1, max: state.machine.cpu) {
                     send(.set("cpu", $0))
                 }
-                Capacity(title: "Memory", icon: "memorychip", value: p.memory, free: free.memory, min: 1, max: state.machine.memory, step: 4, unit: " GiB") {
+                Capacity(title: "Memory", icon: .memory, value: p.memory, free: free.memory, min: 1, max: state.machine.memory, step: 4, unit: " GiB") {
                     send(.set("memory", $0))
                 }
-                Capacity(title: "GPU jobs", icon: "square.grid.3x3", value: p.gpu, free: free.gpu, min: 0, max: 8) {
+                Capacity(title: "GPU jobs", icon: .gpu, value: p.gpu, free: free.gpu, min: 0, max: 8) {
                     send(.set("gpu", $0))
                 }
-                Capacity(title: "Parallel", icon: "rectangle.stack", value: p.jobs, free: free.jobs, min: 1, max: state.machine.cpu) {
+                Capacity(title: "Parallel", icon: .parallel, value: p.jobs, free: free.jobs, min: 1, max: state.machine.cpu) {
                     send(.set("jobs", $0))
                 }
             }.padding(.horizontal, 3)

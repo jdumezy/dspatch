@@ -637,3 +637,45 @@ fn session_labels_precede_process_ancestry() {
         assert_eq!(v["jobs"][0]["agent"], label);
     }
 }
+
+#[test]
+fn monitor_limits_history_and_only_shows_live_process_groups() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let c = Client::new();
+    let monitor = || {
+        let mut socket = UnixStream::connect(c.0.path().join("private/service.sock")).unwrap();
+        socket.write_all(b"{\"op\":\"monitor\"}\n").unwrap();
+        let mut reply = String::new();
+        BufReader::new(socket).read_line(&mut reply).unwrap();
+        serde_json::from_str::<Value>(&reply).unwrap()
+    };
+    let mut job = c.spawn(&[
+        "run",
+        "--agent",
+        "codex",
+        "sh",
+        "-c",
+        "echo $$ > leader; exec sleep 15",
+    ]);
+    wait_until(|| c.0.path().join("leader").exists());
+    let pid = std::fs::read_to_string(c.0.path().join("leader")).unwrap();
+    let live = monitor();
+    assert_eq!(live["jobs"][0]["pgid"], pid.trim().parse::<i32>().unwrap());
+    assert!(live["recent"].as_array().unwrap().is_empty());
+    assert!(c.status()["jobs"][0].get("pgid").is_none());
+    c.ok(&["cancel", "1"]);
+    assert_eq!(job.wait().unwrap().code(), Some(125));
+    let recent = monitor();
+    assert_eq!(recent["recent"][0]["agent"], "codex");
+    assert!(recent["recent"][0].get("pgid").is_none());
+    for _ in 0..33 {
+        c.ok(&["run", "true"]);
+    }
+    let history = monitor();
+    let entries = history["recent"].as_array().unwrap();
+    assert_eq!(entries.len(), 32);
+    assert_eq!(entries[0]["id"], 34);
+    assert_eq!(entries[31]["id"], 3);
+    assert!(c.status().get("recent").is_none());
+}

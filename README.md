@@ -2,6 +2,7 @@
 
 Share CPU workers, memory and GPU slots across local jobs on macOS 26 or newer.
 Benchmarks run alone after managed jobs finish.
+Click the waveform in the menu bar panel to monitor system activity and managed jobs.
 
 ```sh
 ./scripts/install.sh

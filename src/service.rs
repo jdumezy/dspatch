@@ -3,7 +3,7 @@ use crate::scheduler::*;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Write},
@@ -23,6 +23,7 @@ use std::{
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Status,
+    Monitor,
     Update { patch: Patch },
     Cancel { id: u64 },
     Submit { spec: Spec },
@@ -198,29 +199,51 @@ fn pressure() -> &'static str {
     }
 }
 
-fn snapshot(q: &Scheduler, now: Instant) -> Value {
-    let jobs: Vec<_> = q.jobs.iter().map(|j| {
-        let (state,since)=match j.phase {
-            Phase::Waiting=>("waiting",j.queued),
-            Phase::Reserved(at)=>("reserved",at),
-            Phase::Running(at)=>("running",at),
-        };
-        let waited=if j.phase==Phase::Waiting {now} else {since};
-        json!({
-            "id":j.id, "name":j.spec.name, "project":j.spec.project, "agent":j.spec.agent,
-            "bench":j.spec.bench, "priority":j.spec.priority, "grant":j.grant, "reason":j.reason,
-            "state": if j.stop.is_some() {"stopping"} else {state},
-            "elapsed":now.duration_since(since).as_secs(),
-            "waited":waited.duration_since(j.queued).as_secs(),
+fn job_snapshot(j: &Job, now: Instant) -> Value {
+    let (state, since) = match j.phase {
+        Phase::Waiting => ("waiting", j.queued),
+        Phase::Reserved(at) => ("reserved", at),
+        Phase::Running(at) => ("running", at),
+    };
+    let waited = if j.phase == Phase::Waiting {
+        now
+    } else {
+        since
+    };
+    json!({
+        "id":j.id, "name":j.spec.name, "project":j.spec.project, "agent":j.spec.agent,
+        "bench":j.spec.bench, "priority":j.spec.priority, "grant":j.grant, "reason":j.reason,
+        "state": if j.stop.is_some() {"stopping"} else {state},
+        "elapsed":now.duration_since(since).as_secs(),
+        "waited":waited.duration_since(j.queued).as_secs(),
+    })
+}
+
+fn snapshot(state: &State, now: Instant, monitor: bool) -> Value {
+    let q = &state.queue;
+    let jobs: Vec<_> = q
+        .jobs
+        .iter()
+        .map(|j| {
+            let mut row = job_snapshot(j, now);
+            if monitor && let Some(group) = state.groups.get(&j.id) {
+                row["pgid"] = json!(group.pid);
+            }
+            row
         })
-    }).collect();
-    json!({"machine":q.machine,"policy":q.policy,"available":q.available(),"pressure":q.pressure,"jobs":jobs,
-        "version":env!("CARGO_PKG_VERSION")})
+        .collect();
+    let mut result = json!({"machine":q.machine,"policy":q.policy,"available":q.available(),"pressure":q.pressure,"jobs":jobs,
+        "version":env!("CARGO_PKG_VERSION")});
+    if monitor {
+        result["recent"] = json!(state.recent);
+    }
+    result
 }
 
 struct State {
     queue: Scheduler,
     groups: HashMap<u64, Group>,
+    recent: VecDeque<Value>,
     dir: PathBuf,
 }
 type Shared = Arc<Mutex<State>>;
@@ -253,6 +276,15 @@ impl Drop for Lease {
             state = access(&self.state);
         }
         let now = Instant::now();
+        if let Ok(job) = state.queue.job(self.id)
+            && matches!(job.phase, Phase::Running(_))
+        {
+            let mut row = job_snapshot(job, now);
+            row["state"] = json!("ended");
+            row["ended_ms"] = json!(epoch_ms());
+            state.recent.push_front(row);
+            state.recent.truncate(32);
+        }
         state.queue.remove(self.id, now);
         state.queue.schedule(now);
     }
@@ -319,6 +351,7 @@ fn handle(stream: &mut Wire, shared: Shared) -> Result<()> {
     let State {
         queue: q, groups, ..
     } = &mut *state;
+    let monitor = matches!(req, Request::Monitor);
     match req {
         Request::Update { patch } => {
             let policy = q.policy.update(patch, q.machine, epoch_ms())?;
@@ -344,11 +377,11 @@ fn handle(stream: &mut Wire, shared: Shared) -> Result<()> {
             let _ = fs::remove_file(home(false)?.join("service.sock"));
             std::process::exit(0);
         }
-        Request::Status => (),
+        Request::Status | Request::Monitor => (),
         _ => bail!("Invalid request"),
     }
     q.schedule(now);
-    let response = snapshot(q, now);
+    let response = snapshot(&state, now, monitor);
     drop(state);
     write(stream, &response)
 }
@@ -447,6 +480,7 @@ pub fn serve() -> Result<()> {
     let shared = Arc::new(Mutex::new(State {
         queue: q,
         groups: HashMap::new(),
+        recent: VecDeque::new(),
         dir: active,
     }));
     let watcher = shared.clone();

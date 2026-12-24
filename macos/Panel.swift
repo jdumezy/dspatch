@@ -61,15 +61,10 @@ struct JobRow: View {
     let job: Snapshot.Job
     let cancel: () -> Void
     var running: Bool { job.state == "running" }
-    var color: Color { job.bench ? .purple : running ? .teal : .secondary }
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: job.bench ? "gauge.with.dots.needle.67percent" : running ? "terminal" : "clock")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(color)
-                .frame(width: 32, height: 32)
-                .background(color.opacity(0.13), in: .rect(cornerRadius: 9))
+            Badge(instrument: job.bench ? .benchmark : running ? .jobs : .waiting, size: 29)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(job.name).fontWeight(.medium)
@@ -102,6 +97,7 @@ struct JobRow: View {
 
 struct Panel: View {
     @Bindable var store: Store
+    @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
         VStack(spacing: 15) {
@@ -147,6 +143,8 @@ struct Panel: View {
                            startRadius: 0, endRadius: 260)
                 .allowsHitTesting(false)
         }
+        .animation(reduced ? nil : .snappy(duration: 0.22), value: store.settings)
+        .animation(reduced ? nil : .snappy(duration: 0.22), value: store.integrations)
         .task { await store.observe() }
     }
 
@@ -158,9 +156,13 @@ struct Panel: View {
                 }
                 Text(store.integrations ? "Agent integrations" : "Settings").font(.title3.weight(.semibold))
             } else {
-                Image(systemName: "square.stack.3d.up.fill")
-                    .symbolRenderingMode(.hierarchical).foregroundStyle(.tint)
-                    .font(.system(size: 23, weight: .semibold))
+                if Bundle.main.bundleIdentifier == "com.jdumezy.dspatch" {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable().frame(width: 35, height: 35).padding(.horizontal, -3)
+                } else {
+                    Image(systemName: "square.stack.3d.up.fill")
+                        .font(.title).foregroundStyle(Instrument.cpu.tint.gradient)
+                }
                 Text("dspatch").font(.system(size: 21, weight: .bold, design: .rounded))
                 Spacer()
                 if let s = store.snapshot {
@@ -174,6 +176,7 @@ struct Panel: View {
                         store.send(.toggle("paused", !paused))
                     }
                 }
+                RoundButton(title: "Toggle activity monitor", symbol: "waveform.path.ecg") { MonitorWindow.shared.toggle() }
                 RoundButton(title: "Settings", symbol: "gearshape") { store.settings = true }
             }
             if store.settings { Spacer() }

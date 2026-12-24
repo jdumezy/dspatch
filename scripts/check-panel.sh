@@ -4,7 +4,8 @@ cd "$(dirname "$0")/.."
 mkdir -p build
 cargo build --locked
 xcrun swiftc -swift-version 6 -parse-as-library -target "$(uname -m)-apple-macos26.0" \
-    macos/Connection.swift macos/Controls.swift macos/Integrations.swift macos/Panel.swift tests/PanelCheck.swift -o build/PanelCheck
+    macos/Appearance.swift macos/Connection.swift macos/Controls.swift macos/Integrations.swift macos/Panel.swift \
+    macos/Metrics.swift macos/Monitor.swift macos/Trace.swift macos/Workloads.swift tests/PanelCheck.swift -o build/PanelCheck
 export DSPATCH_HOME="$(mktemp -d /tmp/dspatch-panel.XXXXXX)"
 cli=target/debug/dspatch
 cleanup() {

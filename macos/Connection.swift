@@ -24,6 +24,8 @@ struct Snapshot: Decodable, Sendable {
             let gpu, boost: Bool
         }
         let id, elapsed: Int
+        let pgid: Int32?
+        let ended_ms: Int?
         let grant: Grant
         let state, name, project, reason, priority: String
         let agent: String?
@@ -33,6 +35,7 @@ struct Snapshot: Decodable, Sendable {
     let available: Limits
     let machine: Machine
     let jobs: [Job]
+    let recent: [Job]?
     let pressure, version: String
 
     var active: [Job] { jobs.filter { $0.state != "waiting" } }
@@ -48,6 +51,7 @@ enum ConnectionError: LocalizedError {
 
 enum Operation: Sendable {
     case status
+    case monitor
     case set(String, Int)
     case toggle(String, Bool)
     case preset(String)
@@ -58,6 +62,7 @@ enum Operation: Sendable {
     var payload: [String: Any] {
         let patch: [String: Any]
         switch self {
+        case .monitor: return ["op": "monitor"]
         case .status: return ["op": "status"]
         case .set(let key, let value): patch = [key: value]
         case .toggle(let key, let value): patch = [key: value]
