@@ -1,7 +1,10 @@
 # dspatch.
 
-Share CPU workers, memory and GPU slots across local jobs on macOS 26 or newer.
-Benchmarks run alone after managed jobs finish.
+Coordinate builds, tests and benchmarks across AI coding agents on macOS 26 or newer.
+Share CPU workers, memory and GPU slots across jobs, or run a benchmark on its own.
+
+<a href="docs/menu.png"><img src="docs/menu.png" width="38%" alt="Menu bar controls showing resource limits and a benchmark waiting for a build to finish"></a> <a href="docs/activity.png"><img src="docs/activity.png" width="60%" alt="Activity charts for CPU, memory, GPU, disk and network above jobs grouped by agent"></a>
+
 Click the waveform in the menu bar panel to monitor system activity and managed jobs.
 
 ```sh
